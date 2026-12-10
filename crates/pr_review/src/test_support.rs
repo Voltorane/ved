@@ -1,6 +1,6 @@
 //! Fixture data and helpers for driving [`PullRequestView`] in tests without `gh` or `git`.
 
-use gpui::{App, AppContext as _, Context, Entity, Focusable as _, WeakEntity, Window};
+use gpui::{App, AppContext as _, Context, Entity, Focusable as _, Window};
 use language::Point;
 use project::Project;
 use project::git_store::Repository;
@@ -220,7 +220,7 @@ pub fn new_fixture_view(
     project: Entity<Project>,
     repository: Entity<Repository>,
     work_dir: &Path,
-    workspace: WeakEntity<Workspace>,
+    workspace: Entity<Workspace>,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<PullRequestView> {
@@ -262,7 +262,7 @@ pub fn start_composing(
     let row = snapshot.max_point().row.saturating_sub(1);
     let range =
         snapshot.anchor_after(Point::new(row, 0))..snapshot.anchor_before(Point::new(row, 0));
-    view.start_draft(range, window, cx);
+    view.start_draft(range, crate::github::DiffSide::Right, window, cx);
     view.open_reply("T_right", window, cx);
 }
 

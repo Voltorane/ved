@@ -2,7 +2,7 @@ use std::{future::Future, sync::Arc};
 
 use anyhow::Result;
 use collections::{HashMap, HashSet};
-use editor::{Editor, EditorEvent, MultiBuffer};
+use editor::{DiffStyleControls, Editor, EditorEvent, MultiBuffer, SplittableEditor};
 use gpui::{
     Anchor, AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     PromptLevel, ScrollHandle, SharedString, Subscription, Task, WeakEntity, Window,
@@ -25,7 +25,8 @@ use crate::{
     CheckoutPullRequest, LocalRepository, OpenInBrowser, Refresh, ShowConversation, ShowFiles,
     SubmitReview,
     github::{
-        self, Actor, CheckStatus, CommentMode, GithubRepo, IssueComment, MergeMethod, Mergeable,
+        self, Actor, CheckStatus, CommentMode, DiffSide, GithubRepo, IssueComment, MergeMethod,
+        Mergeable,
         PullRequest, PullRequestState, Review, ReviewDecision, ReviewEvent, ReviewState,
         author_login,
     },
@@ -76,7 +77,12 @@ pub struct PullRequestView {
     pub(crate) language_registry: Arc<LanguageRegistry>,
     markdown: HashMap<String, CachedMarkdown>,
     pub(crate) multibuffer: Entity<MultiBuffer>,
+    /// Shows the diff unified or side by side, following the `diff_view_style` setting.
+    pub(crate) splittable: Entity<SplittableEditor>,
+    /// The splittable editor's right (or only) editor, which never changes.
     pub(crate) diff_editor: Entity<Editor>,
+    /// The left editor while the diff is shown side by side.
+    pub(crate) lhs: Option<crate::review_threads::LhsEditor>,
     pub(crate) threads: ThreadsState,
     pub(crate) conversation_composer: Entity<Editor>,
     pub(crate) review_body: Entity<Editor>,
@@ -97,7 +103,7 @@ impl PullRequestView {
         number: u64,
         local: LocalRepository,
         project: Entity<Project>,
-        workspace: WeakEntity<Workspace>,
+        workspace: Entity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -107,22 +113,27 @@ impl PullRequestView {
             multibuffer.set_all_diff_hunks_expanded(cx);
             multibuffer
         });
-        let diff_editor = crate::review_threads::new_diff_editor(
+        let splittable = crate::review_threads::new_diff_editor(
             multibuffer.clone(),
             project.clone(),
+            workspace.clone(),
             cx.weak_entity(),
             window,
             cx,
         );
+        let diff_editor = splittable.read(cx).rhs_editor().clone();
         let diff_subscription = cx.subscribe_in(
             &diff_editor,
             window,
             |this, _, event: &EditorEvent, window, cx| {
                 if let EditorEvent::DiffReviewRequested { range } = event {
-                    this.start_draft(range.clone(), window, cx);
+                    this.start_draft(range.clone(), DiffSide::Right, window, cx);
                 }
             },
         );
+        let split_observation = cx.observe_in(&splittable, window, |this, _, window, cx| {
+            this.sync_lhs_editor(window, cx);
+        });
         let conversation_composer =
             crate::review_threads::new_composer("Leave a comment", window, cx);
         let review_body = crate::review_threads::new_composer(
@@ -136,7 +147,7 @@ impl PullRequestView {
             number,
             local,
             project,
-            workspace,
+            workspace: workspace.downgrade(),
             focus_handle: cx.focus_handle(),
             pull_request: None,
             load_state: LoadState::Loading,
@@ -146,7 +157,9 @@ impl PullRequestView {
             language_registry,
             markdown: HashMap::default(),
             multibuffer,
+            splittable,
             diff_editor,
+            lhs: None,
             threads: ThreadsState::default(),
             conversation_composer,
             review_body,
@@ -156,7 +169,7 @@ impl PullRequestView {
             refresh_task: Task::ready(()),
             mutation_task: None,
             clear_busy_after_refresh: false,
-            _subscriptions: vec![diff_subscription],
+            _subscriptions: vec![diff_subscription, split_observation],
         }
     }
 
@@ -784,6 +797,7 @@ impl PullRequestView {
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                     )
+                    .child(DiffStyleControls::new(self.splittable.clone()))
                 },
             );
 

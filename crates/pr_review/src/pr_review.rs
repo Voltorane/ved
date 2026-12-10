@@ -142,7 +142,7 @@ pub(crate) fn open_pull_request(
         workspace.activate_item(&existing, true, true, window, cx);
         return;
     }
-    let workspace_handle = cx.weak_entity();
+    let workspace_handle = cx.entity();
     let project = workspace.project().clone();
     let view = cx.new(|cx| {
         let mut view =

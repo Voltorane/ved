@@ -4,15 +4,18 @@ use anyhow::{Context as _, Result, anyhow};
 use buffer_diff::BufferDiff;
 use collections::{HashMap, HashSet};
 use editor::{
-    Addon, Editor, HiddenDiffHunkRenderer, MultiBuffer, SelectionEffects,
-    display_map::{BlockPlacement, BlockProperties, BlockStyle, CustomBlockId},
+    Addon, Editor, EditorEvent, EditorSettings, HiddenDiffHunkRenderer, MultiBuffer,
+    SelectionEffects, SplittableEditor,
+    display_map::{
+        BlockPlacement, BlockProperties, BlockStyle, CustomBlockId, DisplayRow, ToDisplayPoint as _,
+    },
     multibuffer_context_lines,
     scroll::Autoscroll,
 };
 use git::status::{FileStatus, StatusCode, TrackedStatus};
 use gpui::{
     AnyElement, App, AsyncWindowContext, Context, Entity, Focusable as _, MouseButton, PromptLevel,
-    SharedString, Task, WeakEntity, Window,
+    SharedString, Subscription, Task, WeakEntity, Window,
 };
 use language::{
     Buffer, BufferId, Capability, DiskState, LanguageRegistry, LineEnding, OffsetRangeExt as _,
@@ -22,6 +25,7 @@ use multi_buffer::{
     Anchor, ExcerptBoundaryInfo, MultiBufferRow, MultiBufferSnapshot, PathKey, ToPoint as _,
 };
 use project::{Project, ProjectPath, WorktreeId};
+use settings::Settings as _;
 use ui::{ContextMenu, Tooltip, prelude::*};
 use util::{ResultExt as _, paths::PathStyle, rel_path::RelPath};
 use workspace::Workspace;
@@ -95,9 +99,37 @@ fn git_line_count(snapshot: &language::BufferSnapshot) -> u32 {
 
 struct Draft {
     id: usize,
+    /// Which diff editor shows the draft: the left one only while the diff is split.
+    editor_side: DiffSide,
     block_id: CustomBlockId,
     location: NewThreadLocation,
     editor: Entity<Editor>,
+}
+
+/// The left editor of a side-by-side diff, set up for commenting.
+pub(crate) struct LhsEditor {
+    pub(crate) editor: Entity<Editor>,
+    _subscription: Subscription,
+}
+
+/// Rows of the diff editors, keyed by `(path, side, line)`. While the diff is split, left lines
+/// are only looked up in the left editor and right lines in the right one.
+struct DiffRows {
+    right: (MultiBufferSnapshot, HashMap<(String, DiffSide, u32), u32>),
+    left: Option<(MultiBufferSnapshot, HashMap<(String, DiffSide, u32), u32>)>,
+}
+
+impl DiffRows {
+    fn find(&self, path: &str, side: DiffSide, line: u32) -> Option<(DiffSide, Anchor)> {
+        let key = (path.to_string(), side, line);
+        let (editor_side, (snapshot, rows)) = match (&self.left, side) {
+            (Some(left), DiffSide::Left) => (DiffSide::Left, left),
+            _ => (DiffSide::Right, &self.right),
+        };
+        let row = *rows.get(&key)?;
+        let anchor = snapshot.anchor_after(Point::new(row, snapshot.line_len(MultiBufferRow(row))));
+        Some((editor_side, anchor))
+    }
 }
 
 #[derive(Default)]
@@ -116,9 +148,9 @@ pub(crate) struct ThreadsState {
     loaded_commits: Option<(String, String)>,
     pub(crate) diff_state: DiffState,
     diff_task: Option<Task<()>>,
-    thread_blocks: HashMap<String, CustomBlockId>,
-    /// Threads shown inline in the diff, ordered by position.
-    placed: Vec<(Anchor, String)>,
+    thread_blocks: HashMap<String, (DiffSide, CustomBlockId)>,
+    /// Threads shown inline in the diff, with the diff editor showing each.
+    placed: Vec<(DiffSide, Anchor, String)>,
     drafts: Vec<Draft>,
     next_draft_id: usize,
     reply_editors: HashMap<String, Entity<Editor>>,
@@ -354,6 +386,11 @@ impl language::File for PrBlob {
     }
 }
 
+fn file_path_key(path: &str) -> Option<PathKey> {
+    let path = RelPath::from_unix_str(path).log_err()?;
+    Some(PathKey::with_sort_prefix(0, path.into_arc()))
+}
+
 struct BuiltFile {
     path: String,
     buffer: Entity<Buffer>,
@@ -503,7 +540,7 @@ impl Addon for PrDiffAddon {
         view.threads
             .files
             .iter()
-            .find(|file| file.buffer_id == buffer_id)
+            .find(|file| file.buffer_id == buffer_id || file.base_buffer_id == buffer_id)
             .map(|file| file.status)
     }
 
@@ -578,19 +615,40 @@ impl Addon for PrDiffAddon {
 pub(crate) fn new_diff_editor(
     multibuffer: Entity<MultiBuffer>,
     project: Entity<Project>,
+    workspace: Entity<Workspace>,
     view: WeakEntity<PullRequestView>,
     window: &mut Window,
     cx: &mut App,
-) -> Entity<Editor> {
+) -> Entity<SplittableEditor> {
     cx.new(|cx| {
-        let mut editor = Editor::for_multibuffer(multibuffer, Some(project), window, cx);
-        editor.set_diff_hunk_renderer(Some(Arc::new(HiddenDiffHunkRenderer)), cx);
-        editor.set_show_bookmarks(false, cx);
-        editor.set_show_breakpoints(false, cx);
-        editor.set_show_runnables(false, cx);
-        editor.set_show_code_actions(false, cx);
-        editor.set_external_diff_review(true, cx);
-        editor.register_addon(PrDiffAddon { view: view.clone() });
+        let splittable = SplittableEditor::new(
+            EditorSettings::get_global(cx).diff_view_style,
+            multibuffer,
+            project,
+            workspace,
+            window,
+            cx,
+        );
+        splittable.set_diff_hunk_renderer(Some(Arc::new(HiddenDiffHunkRenderer)), cx);
+        splittable.rhs_editor().update(cx, |editor, cx| {
+            editor.set_show_bookmarks(false, cx);
+            editor.set_show_breakpoints(false, cx);
+            editor.set_show_runnables(false, cx);
+            editor.set_show_code_actions(false, cx);
+            configure_comment_editor(editor, view, cx);
+        });
+        splittable
+    })
+}
+
+/// Lets an editor of the diff start review comments from its gutter and context menu.
+fn configure_comment_editor(
+    editor: &mut Editor,
+    view: WeakEntity<PullRequestView>,
+    cx: &mut Context<Editor>,
+) {
+    editor.set_external_diff_review(true, cx);
+    editor.register_addon(PrDiffAddon { view: view.clone() });
         editor.set_custom_context_menu(move |_, _, window, cx| {
             let view = view.clone();
             Some(ContextMenu::build(window, cx, move |menu, _, _| {
@@ -620,8 +678,6 @@ pub(crate) fn new_diff_editor(
                 .action("Copy", Box::new(editor::actions::Copy))
             }))
         });
-        editor
-    })
 }
 
 pub(crate) fn new_composer(placeholder: &str, window: &mut Window, cx: &mut App) -> Entity<Editor> {
@@ -806,16 +862,24 @@ impl PullRequestView {
 
     fn set_diff(&mut self, loaded: Vec<BuiltFile>, cx: &mut Context<Self>) {
         let drafts = std::mem::take(&mut self.threads.drafts);
-        if !drafts.is_empty() {
-            let draft_blocks = drafts.iter().map(|draft| draft.block_id).collect();
-            self.diff_editor.update(cx, |editor, cx| {
-                editor.remove_blocks(draft_blocks, None, cx)
-            });
-        }
+        self.remove_blocks(
+            drafts.iter().map(|draft| (draft.editor_side, draft.block_id)),
+            cx,
+        );
         self.remove_all_blocks(cx);
-        self.multibuffer
-            .update(cx, |multibuffer, cx| multibuffer.clear(cx));
-        self.threads.files.clear();
+        let old_paths = self
+            .threads
+            .files
+            .drain(..)
+            .map(|file| file.path)
+            .collect::<Vec<_>>();
+        self.splittable.update(cx, |splittable, cx| {
+            for path in old_paths {
+                if let Some(path_key) = file_path_key(&path) {
+                    splittable.remove_excerpts_for_path(path_key, cx);
+                }
+            }
+        });
 
         let Some(pull_request) = self.pull_request.clone() else {
             return;
@@ -862,18 +926,18 @@ impl PullRequestView {
             let old_line_count = git_line_count(&base_text);
             let new_line_count = git_line_count(&snapshot);
             let buffer_id = snapshot.remote_id();
-            let Some(rel_path) = RelPath::from_unix_str(&path).log_err() else {
+            let Some(path_key) = file_path_key(&path) else {
                 continue;
             };
-            self.multibuffer.update(cx, |multibuffer, cx| {
-                multibuffer.update_excerpts_for_path(
-                    PathKey::with_sort_prefix(0, rel_path.into_arc()),
+            self.splittable.update(cx, |splittable, cx| {
+                splittable.update_excerpts_for_path(
+                    path_key,
                     buffer.clone(),
                     ranges,
                     context_lines,
+                    diff,
                     cx,
                 );
-                multibuffer.add_diff(diff, cx);
             });
             if pull_request
                 .files
@@ -907,18 +971,128 @@ impl PullRequestView {
     }
 
     fn remove_all_blocks(&mut self, cx: &mut Context<Self>) {
-        let mut block_ids = self
+        let mut blocks = self
             .threads
             .thread_blocks
             .drain()
-            .map(|(_, block_id)| block_id)
-            .collect::<HashSet<_>>();
-        block_ids.extend(self.threads.drafts.drain(..).map(|draft| draft.block_id));
+            .map(|(_, block)| block)
+            .collect::<Vec<_>>();
+        blocks.extend(
+            self.threads
+                .drafts
+                .drain(..)
+                .map(|draft| (draft.editor_side, draft.block_id)),
+        );
         self.threads.placed.clear();
-        if !block_ids.is_empty() {
-            self.diff_editor
-                .update(cx, |editor, cx| editor.remove_blocks(block_ids, None, cx));
+        self.remove_blocks(blocks, cx);
+    }
+
+    fn remove_blocks(
+        &self,
+        blocks: impl IntoIterator<Item = (DiffSide, CustomBlockId)>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut right = HashSet::default();
+        let mut left = HashSet::default();
+        for (side, block_id) in blocks {
+            match side {
+                DiffSide::Right => right.insert(block_id),
+                DiffSide::Left => left.insert(block_id),
+            };
         }
+        if !right.is_empty() {
+            self.diff_editor
+                .update(cx, |editor, cx| editor.remove_blocks(right, None, cx));
+        }
+        if !left.is_empty()
+            && let Some(lhs) = &self.lhs
+        {
+            lhs.editor
+                .update(cx, |editor, cx| editor.remove_blocks(left, None, cx));
+        }
+    }
+
+    /// The diff editor showing `side`'s rows of threads and drafts: the left editor exists only
+    /// while the diff is split.
+    fn editor_for(&self, editor_side: DiffSide) -> Option<&Entity<Editor>> {
+        match editor_side {
+            DiffSide::Right => Some(&self.diff_editor),
+            DiffSide::Left => self.lhs.as_ref().map(|lhs| &lhs.editor),
+        }
+    }
+
+    fn snapshot_for(&self, editor_side: DiffSide, cx: &App) -> Option<MultiBufferSnapshot> {
+        let editor = self.editor_for(editor_side)?;
+        Some(editor.read(cx).buffer().read(cx).snapshot(cx))
+    }
+
+    /// The editor the user last worked in, which is the left one only while the diff is split.
+    fn focused_editor_side(&self, cx: &App) -> DiffSide {
+        match &self.lhs {
+            Some(lhs) if self.splittable.read(cx).focused_editor() == &lhs.editor => DiffSide::Left,
+            _ => DiffSide::Right,
+        }
+    }
+
+    fn diff_rows(&self, cx: &App) -> DiffRows {
+        let right_snapshot = self.multibuffer.read(cx).snapshot(cx);
+        let mut right_rows = visible_rows(&self.threads, &right_snapshot);
+        let left = self.snapshot_for(DiffSide::Left, cx).map(|snapshot| {
+            let mut rows = visible_rows(&self.threads, &snapshot);
+            rows.retain(|(_, side, _), _| *side == DiffSide::Left);
+            (snapshot, rows)
+        });
+        if left.is_some() {
+            right_rows.retain(|(_, side, _), _| *side == DiffSide::Right);
+        }
+        DiffRows {
+            right: (right_snapshot, right_rows),
+            left,
+        }
+    }
+
+    pub(crate) fn notify_diff_editors(&self, cx: &mut Context<Self>) {
+        self.diff_editor.update(cx, |_, cx| cx.notify());
+        if let Some(lhs) = &self.lhs {
+            lhs.editor.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    /// Follows the diff being split or unsplit: sets the new left editor up for commenting and
+    /// moves threads and drafts to the editor that now shows their lines.
+    pub(crate) fn sync_lhs_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lhs_editor = self.splittable.read(cx).lhs_editor().cloned();
+        if lhs_editor.as_ref().map(|editor| editor.entity_id())
+            == self.lhs.as_ref().map(|lhs| lhs.editor.entity_id())
+        {
+            return;
+        }
+        let drafts = std::mem::take(&mut self.threads.drafts);
+        self.remove_blocks(
+            drafts.iter().map(|draft| (draft.editor_side, draft.block_id)),
+            cx,
+        );
+        self.remove_all_blocks(cx);
+        self.lhs = lhs_editor.map(|editor| {
+            let view = cx.weak_entity();
+            editor.update(cx, |editor, cx| configure_comment_editor(editor, view, cx));
+            let subscription = cx.subscribe_in(
+                &editor,
+                window,
+                |this, _, event: &EditorEvent, window, cx| {
+                    if let EditorEvent::DiffReviewRequested { range } = event {
+                        this.start_draft(range.clone(), DiffSide::Left, window, cx);
+                    }
+                },
+            );
+            LhsEditor {
+                editor,
+                _subscription: subscription,
+            }
+        });
+        self.sync_thread_blocks(cx);
+        self.restore_drafts(drafts, cx);
+        cx.notify();
     }
 
     /// Re-creates the inline thread blocks from the current pull request data.
@@ -933,78 +1107,87 @@ impl PullRequestView {
             .threads
             .thread_blocks
             .drain()
-            .map(|(_, block_id)| block_id)
-            .collect::<HashSet<_>>();
+            .map(|(_, block)| block)
+            .collect::<Vec<_>>();
+        self.remove_blocks(old_blocks, cx);
         self.threads.placed.clear();
 
-        let snapshot = self.multibuffer.read(cx).snapshot(cx);
-        let rows = visible_rows(&self.threads, &snapshot);
+        let rows = self.diff_rows(cx);
         let mut placements = Vec::new();
         for thread in &pull_request.threads {
             if !thread.is_on_diff() {
                 continue;
             }
             let Some(line) = thread.line else { continue };
-            let Some(row) = rows.get(&(thread.path.clone(), thread.diff_side, line)) else {
+            if let Some((editor_side, anchor)) = rows.find(&thread.path, thread.diff_side, line) {
+                placements.push((editor_side, anchor, thread.id.clone()));
+            }
+        }
+
+        for editor_side in [DiffSide::Right, DiffSide::Left] {
+            let side_placements = placements
+                .iter()
+                .filter(|(side, _, _)| *side == editor_side)
+                .collect::<Vec<_>>();
+            if side_placements.is_empty() {
+                continue;
+            }
+            let Some(editor) = self.editor_for(editor_side).cloned() else {
                 continue;
             };
-            let anchor =
-                snapshot.anchor_after(Point::new(*row, snapshot.line_len(MultiBufferRow(*row))));
-            placements.push((anchor, thread.id.clone()));
-        }
-
-        let view = cx.weak_entity();
-        let blocks = placements
-            .iter()
-            .map(|(anchor, thread_id)| {
-                let view = view.clone();
-                let thread_id = thread_id.clone();
-                BlockProperties {
-                    placement: BlockPlacement::Below(*anchor),
-                    height: Some(1),
-                    style: BlockStyle::Sticky,
-                    render: Arc::new(move |cx| {
-                        let gutter_width = cx.margins.gutter.full_width();
-                        let element = view.upgrade().and_then(|entity| {
-                            let this = entity.read(cx);
-                            let pull_request = this.pull_request.clone()?;
-                            let thread = pull_request
-                                .threads
-                                .iter()
-                                .find(|thread| thread.id == thread_id)?;
-                            Some(render_thread_card(
-                                this,
-                                thread,
-                                false,
-                                view.clone(),
-                                cx.window,
-                                cx.app,
-                            ))
-                        });
-                        block_container(
-                            gutter_width,
-                            element.unwrap_or_else(|| div().into_any_element()),
-                        )
-                    }),
-                    priority: 0,
-                }
-            })
-            .collect::<Vec<_>>();
-
-        let block_ids = self.diff_editor.update(cx, |editor, cx| {
-            if !old_blocks.is_empty() {
-                editor.remove_blocks(old_blocks, None, cx);
+            let blocks = side_placements
+                .iter()
+                .map(|(_, anchor, thread_id)| self.thread_block(*anchor, thread_id.clone(), cx))
+                .collect::<Vec<_>>();
+            let block_ids = editor.update(cx, |editor, cx| editor.insert_blocks(blocks, None, cx));
+            for ((_, anchor, thread_id), block_id) in side_placements.into_iter().zip(block_ids) {
+                self.threads
+                    .thread_blocks
+                    .insert(thread_id.clone(), (editor_side, block_id));
+                self.threads
+                    .placed
+                    .push((editor_side, *anchor, thread_id.clone()));
             }
-            editor.insert_blocks(blocks, None, cx)
-        });
-        for ((anchor, thread_id), block_id) in placements.into_iter().zip(block_ids) {
-            self.threads
-                .thread_blocks
-                .insert(thread_id.clone(), block_id);
-            self.threads.placed.push((anchor, thread_id));
         }
-        self.threads.placed.sort_by(|a, b| a.0.cmp(&b.0, &snapshot));
         cx.notify();
+    }
+
+    fn thread_block(
+        &self,
+        anchor: Anchor,
+        thread_id: String,
+        cx: &mut Context<Self>,
+    ) -> BlockProperties<Anchor> {
+        let view = cx.weak_entity();
+        BlockProperties {
+            placement: BlockPlacement::Below(anchor),
+            height: Some(1),
+            style: BlockStyle::Sticky,
+            render: Arc::new(move |cx| {
+                let gutter_width = cx.margins.gutter.full_width();
+                let element = view.upgrade().and_then(|entity| {
+                    let this = entity.read(cx);
+                    let pull_request = this.pull_request.clone()?;
+                    let thread = pull_request
+                        .threads
+                        .iter()
+                        .find(|thread| thread.id == thread_id)?;
+                    Some(render_thread_card(
+                        this,
+                        thread,
+                        false,
+                        view.clone(),
+                        cx.window,
+                        cx.app,
+                    ))
+                });
+                block_container(
+                    gutter_width,
+                    element.unwrap_or_else(|| div().into_any_element()),
+                )
+            }),
+            priority: 0,
+        }
     }
 
     pub(crate) fn render_files(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1106,7 +1289,7 @@ impl PullRequestView {
                                 ),
                         )
                     })
-                    .child(div().flex_1().min_h_0().child(self.diff_editor.clone()))
+                    .child(div().flex_1().min_h_0().child(self.splittable.clone()))
                     .into_any_element()
             }
         }
@@ -1115,10 +1298,13 @@ impl PullRequestView {
     pub(crate) fn start_draft(
         &mut self,
         range: Range<Anchor>,
+        editor_side: DiffSide,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let snapshot = self.multibuffer.read(cx).snapshot(cx);
+        let Some(snapshot) = self.snapshot_for(editor_side, cx) else {
+            return;
+        };
         let start_row = range.start.to_point(&snapshot).row;
         let end_row = range.end.to_point(&snapshot).row;
         let location = location_for_row(&self.threads, &snapshot, start_row)
@@ -1145,12 +1331,14 @@ impl PullRequestView {
         let editor = new_composer("Leave a comment", window, cx);
         let draft_id = self.threads.next_draft_id;
         self.threads.next_draft_id += 1;
-        let Some(block_id) = self.insert_draft_block(draft_id, end_row, true, cx) else {
+        let Some(block_id) = self.insert_draft_block(draft_id, editor_side, end_row, true, cx)
+        else {
             return;
         };
         window.focus(&editor.focus_handle(cx), cx);
         self.threads.drafts.push(Draft {
             id: draft_id,
+            editor_side,
             block_id,
             location,
             editor,
@@ -1161,15 +1349,28 @@ impl PullRequestView {
     fn insert_draft_block(
         &mut self,
         draft_id: usize,
+        editor_side: DiffSide,
         end_row: u32,
         autoscroll: bool,
         cx: &mut Context<Self>,
     ) -> Option<CustomBlockId> {
-        let snapshot = self.multibuffer.read(cx).snapshot(cx);
+        let snapshot = self.snapshot_for(editor_side, cx)?;
         let anchor = snapshot.anchor_after(Point::new(
             end_row,
             snapshot.line_len(MultiBufferRow(end_row)),
         ));
+        self.insert_draft_block_at(draft_id, editor_side, anchor, autoscroll, cx)
+    }
+
+    fn insert_draft_block_at(
+        &mut self,
+        draft_id: usize,
+        editor_side: DiffSide,
+        anchor: Anchor,
+        autoscroll: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<CustomBlockId> {
+        let editor = self.editor_for(editor_side)?.clone();
         let view = cx.weak_entity();
         let block = BlockProperties {
             placement: BlockPlacement::Below(anchor),
@@ -1193,7 +1394,7 @@ impl PullRequestView {
             }),
             priority: 1,
         };
-        self.diff_editor.update(cx, |editor, cx| {
+        editor.update(cx, |editor, cx| {
             editor
                 .insert_blocks([block], autoscroll.then(Autoscroll::fit), cx)
                 .into_iter()
@@ -1207,23 +1408,26 @@ impl PullRequestView {
         if drafts.is_empty() {
             return;
         }
-        let snapshot = self.multibuffer.read(cx).snapshot(cx);
-        let rows = visible_rows(&self.threads, &snapshot);
+        let rows = self.diff_rows(cx);
         let mut lost = Vec::new();
         for draft in drafts {
             let location = &draft.location;
-            let end_row = rows.get(&(location.path.clone(), location.side, location.line));
+            let end = rows.find(&location.path, location.side, location.line);
             let start_visible = location
                 .start
-                .is_none_or(|(line, side)| rows.contains_key(&(location.path.clone(), side, line)));
-            let block_id = match end_row {
-                Some(&end_row) if start_visible => {
-                    self.insert_draft_block(draft.id, end_row, false, cx)
-                }
+                .is_none_or(|(line, side)| rows.find(&location.path, side, line).is_some());
+            let placed = match end {
+                Some((editor_side, anchor)) if start_visible => self
+                    .insert_draft_block_at(draft.id, editor_side, anchor, false, cx)
+                    .map(|block_id| (editor_side, block_id)),
                 _ => None,
             };
-            match block_id {
-                Some(block_id) => self.threads.drafts.push(Draft { block_id, ..draft }),
+            match placed {
+                Some((editor_side, block_id)) => self.threads.drafts.push(Draft {
+                    editor_side,
+                    block_id,
+                    ..draft
+                }),
                 None => {
                     let text = draft.editor.read(cx).text(cx);
                     if !text.trim().is_empty() {
@@ -1254,7 +1458,11 @@ impl PullRequestView {
             return;
         }
         self.tab = crate::pr_view::Tab::Files;
-        let range = self.diff_editor.update(cx, |editor, cx| {
+        let editor_side = self.focused_editor_side(cx);
+        let Some(editor) = self.editor_for(editor_side).cloned() else {
+            return;
+        };
+        let range = editor.update(cx, |editor, cx| {
             let snapshot = editor.buffer().read(cx).snapshot(cx);
             let selection = editor
                 .selections
@@ -1268,7 +1476,7 @@ impl PullRequestView {
             snapshot.anchor_after(Point::new(range.start.row, 0))
                 ..snapshot.anchor_before(Point::new(end_row, 0))
         });
-        self.start_draft(range, window, cx);
+        self.start_draft(range, editor_side, window, cx);
     }
 
     fn jump_to_thread(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1276,35 +1484,56 @@ impl PullRequestView {
             return;
         }
         self.tab = crate::pr_view::Tab::Files;
-        let placed = self.threads.placed.clone();
-        self.diff_editor.update(cx, |editor, cx| {
-            let snapshot = editor.buffer().read(cx).snapshot(cx);
-            let cursor = editor.selections.newest_anchor().head();
-            let cursor_row = cursor.to_point(&snapshot).row;
-            let target = if forward {
-                placed
-                    .iter()
-                    .find(|(anchor, _)| anchor.to_point(&snapshot).row > cursor_row)
-                    .or_else(|| placed.first())
-            } else {
-                placed
-                    .iter()
-                    .rev()
-                    .find(|(anchor, _)| anchor.to_point(&snapshot).row < cursor_row)
-                    .or_else(|| placed.last())
-            };
-            if let Some((anchor, _)) = target {
-                let row = anchor.to_point(&snapshot).row;
-                let target = snapshot.anchor_before(Point::new(row, 0));
-                editor.change_selections(
-                    SelectionEffects::scroll(Autoscroll::center()),
-                    window,
-                    cx,
-                    |selections| selections.select_anchor_ranges([target..target]),
-                );
+        // Both editors of a split diff keep matching lines on the same display row, so display
+        // rows order threads across them.
+        let display_row = |editor: &Entity<Editor>, anchor: Anchor, cx: &mut Context<Self>| {
+            editor.update(cx, |editor, cx| {
+                anchor.to_display_point(&editor.display_snapshot(cx)).row()
+            })
+        };
+        let cursor_side = self.focused_editor_side(cx);
+        let Some(cursor_editor) = self.editor_for(cursor_side).cloned() else {
+            return;
+        };
+        let cursor = cursor_editor.read(cx).selections.newest_anchor().head();
+        let cursor_row = display_row(&cursor_editor, cursor, cx);
+        let mut targets: Vec<(DisplayRow, DiffSide, Anchor)> = Vec::new();
+        for (editor_side, anchor, _) in self.threads.placed.clone() {
+            if let Some(editor) = self.editor_for(editor_side).cloned() {
+                targets.push((display_row(&editor, anchor, cx), editor_side, anchor));
             }
+        }
+        targets.sort_by_key(|(row, _, _)| *row);
+        let target = if forward {
+            targets
+                .iter()
+                .find(|(row, _, _)| *row > cursor_row)
+                .or_else(|| targets.first())
+        } else {
+            targets
+                .iter()
+                .rev()
+                .find(|(row, _, _)| *row < cursor_row)
+                .or_else(|| targets.last())
+        };
+        let Some(&(_, editor_side, anchor)) = target else {
+            return;
+        };
+        let Some(editor) = self.editor_for(editor_side).cloned() else {
+            return;
+        };
+        editor.update(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let row = anchor.to_point(&snapshot).row;
+            let target = snapshot.anchor_before(Point::new(row, 0));
+            editor.change_selections(
+                SelectionEffects::scroll(Autoscroll::center()),
+                window,
+                cx,
+                |selections| selections.select_anchor_ranges([target..target]),
+            );
         });
-        window.focus(&self.diff_editor.focus_handle(cx), cx);
+        window.focus(&editor.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -1327,7 +1556,10 @@ impl PullRequestView {
     }
 
     pub(crate) fn open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.diff_editor.update(cx, |editor, cx| {
+        let Some(editor) = self.editor_for(self.focused_editor_side(cx)).cloned() else {
+            return;
+        };
+        let target = editor.update(cx, |editor, cx| {
             let snapshot = editor.buffer().read(cx).snapshot(cx);
             let head = editor
                 .selections
@@ -1516,7 +1748,7 @@ impl PullRequestView {
         if !self.threads.expanded_resolved.remove(thread_id) {
             self.threads.expanded_resolved.insert(thread_id.to_string());
         }
-        self.diff_editor.update(cx, |_, cx| cx.notify());
+        self.notify_diff_editors(cx);
         cx.notify();
     }
 
@@ -1539,11 +1771,14 @@ impl PullRequestView {
                     .position(|draft| draft.id == *draft_id)
                 {
                     let draft = self.threads.drafts.remove(index);
-                    self.diff_editor.update(cx, |editor, cx| {
-                        editor.remove_blocks(HashSet::from_iter([draft.block_id]), None, cx)
-                    });
+                    self.remove_blocks([(draft.editor_side, draft.block_id)], cx);
+                    let editor = self
+                        .editor_for(draft.editor_side)
+                        .unwrap_or(&self.diff_editor);
+                    window.focus(&editor.focus_handle(cx), cx);
+                } else {
+                    window.focus(&self.diff_editor.focus_handle(cx), cx);
                 }
-                window.focus(&self.diff_editor.focus_handle(cx), cx);
             }
             ComposerTarget::Reply(thread_id) => {
                 self.threads.reply_editors.remove(thread_id);
@@ -1553,7 +1788,7 @@ impl PullRequestView {
                 self.threads.edit_editors.remove(comment_id);
             }
         }
-        self.diff_editor.update(cx, |_, cx| cx.notify());
+        self.notify_diff_editors(cx);
         cx.notify();
     }
 
@@ -2215,18 +2450,27 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
     use project::FakeFs;
     use serde_json::json;
-    use settings::SettingsStore;
+    use settings::{DiffViewStyle, SettingsStore};
     use std::path::Path;
     use util::path;
     use workspace::MultiWorkspace;
 
     fn init_test(cx: &mut TestAppContext) {
+        init_test_with_style(DiffViewStyle::Unified, cx);
+    }
+
+    fn init_test_with_style(style: DiffViewStyle, cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
             crate::init(cx);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(style);
+                });
+            });
         });
     }
 
@@ -2252,6 +2496,23 @@ mod tests {
         cx: &'a mut TestAppContext,
     ) -> (Entity<PullRequestView>, &'a mut VisualTestContext) {
         init_test(cx);
+        open_initialized_view(pull_request, diff, lib_rs, cx).await
+    }
+
+    async fn open_split_fixture(
+        cx: &mut TestAppContext,
+    ) -> (Entity<PullRequestView>, &mut VisualTestContext) {
+        init_test_with_style(DiffViewStyle::Split, cx);
+        let (pull_request, diff) = fixture();
+        open_initialized_view(pull_request, diff, "one\n2\nthree\nfour\nfive\n", cx).await
+    }
+
+    async fn open_initialized_view<'a>(
+        pull_request: PullRequest,
+        diff: PrDiff,
+        lib_rs: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<PullRequestView>, &'a mut VisualTestContext) {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
             path!("/project"),
@@ -2267,7 +2528,7 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
         let view = workspace.update_in(cx, |workspace, window, cx| {
-            let workspace_handle = cx.weak_entity();
+            let workspace_handle = cx.entity();
             let local = LocalRepository {
                 repository,
                 work_dir: Path::new(path!("/project")).into(),
@@ -2306,6 +2567,63 @@ mod tests {
             .buffer(file.buffer_id)
             .expect("buffer");
         buffer.read(cx).file().expect("file").disk_state()
+    }
+
+    fn block_side(view: &PullRequestView, thread_id: &str) -> Option<DiffSide> {
+        view.threads
+            .thread_blocks
+            .get(thread_id)
+            .map(|(side, _)| *side)
+    }
+
+    #[gpui::test]
+    async fn test_split_diff_shows_left_threads_and_drafts_in_left_editor(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = open_split_fixture(cx).await;
+        view.update_in(cx, |view, window, cx| view.set_tab(Tab::Files, window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        view.read_with(cx, |view, _| {
+            assert!(view.lhs.is_some(), "the diff should be split");
+            assert_eq!(block_side(view, "T_left"), Some(DiffSide::Left));
+            assert_eq!(block_side(view, "T_right"), Some(DiffSide::Right));
+            assert!(view.threads.is_placed("T_resolved"));
+            assert!(view.threads.is_placed("T_pending"));
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            let snapshot = view.snapshot_for(DiffSide::Left, cx).unwrap();
+            let rows = visible_rows(&view.threads, &snapshot);
+            let row = rows[&("docs/old.md".to_string(), DiffSide::Left, 1)];
+            let anchor = snapshot.anchor_after(Point::new(row, 0));
+            view.start_draft(anchor..anchor, DiffSide::Left, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let draft = &view.threads.drafts[0];
+            assert_eq!(draft.editor_side, DiffSide::Left);
+            assert_eq!(draft.location.path, "docs/old.md");
+            assert_eq!(draft.location.side, DiffSide::Left);
+            assert_eq!(draft.location.line, 1);
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            view.splittable.update(cx, |splittable, cx| {
+                splittable.toggle_split(&editor::ToggleSplitDiff, window, cx)
+            });
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.lhs.is_none(), "the diff should be unified");
+            assert_eq!(block_side(view, "T_left"), Some(DiffSide::Right));
+            assert_eq!(block_side(view, "T_right"), Some(DiffSide::Right));
+            let draft = &view.threads.drafts[0];
+            assert_eq!(draft.editor_side, DiffSide::Right);
+            assert_eq!(draft.location.side, DiffSide::Left);
+        });
     }
 
     #[gpui::test]
@@ -2357,7 +2675,7 @@ mod tests {
 
             let snapshot = view.multibuffer.read(cx).snapshot(cx);
             let pull_request = view.pull_request.clone().unwrap();
-            for (anchor, thread_id) in &view.threads.placed {
+            for (_, anchor, thread_id) in &view.threads.placed {
                 let thread = pull_request
                     .threads
                     .iter()
@@ -2417,9 +2735,9 @@ mod tests {
 
         view.update_in(cx, |view, window, cx| {
             let range = range_for(view, deleted_row, deleted_row, cx);
-            view.start_draft(range, window, cx);
+            view.start_draft(range, DiffSide::Right, window, cx);
             let range = range_for(view, added_row, context_row, cx);
-            view.start_draft(range, window, cx);
+            view.start_draft(range, DiffSide::Right, window, cx);
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -2539,7 +2857,7 @@ mod tests {
         view.read_with(cx, |view, cx| {
             assert!(view.threads.is_placed("T_context"));
             let snapshot = view.multibuffer.read(cx).snapshot(cx);
-            let (anchor, _) = &view.threads.placed[0];
+            let (_, anchor, _) = &view.threads.placed[0];
             assert_eq!(
                 location_for_row(&view.threads, &snapshot, anchor.to_point(&snapshot).row),
                 Some(("src/lib.rs".to_string(), DiffSide::Right, 3)),
@@ -2610,7 +2928,7 @@ mod tests {
                 let row = row_of(view, "src/lib.rs", DiffSide::Right, line, cx);
                 let range = snapshot.anchor_after(Point::new(row, 0))
                     ..snapshot.anchor_before(Point::new(row, 0));
-                view.start_draft(range, window, cx);
+                view.start_draft(range, DiffSide::Right, window, cx);
             }
             for (draft, text) in view.threads.drafts.iter().zip(["kept", "dropped"]) {
                 draft

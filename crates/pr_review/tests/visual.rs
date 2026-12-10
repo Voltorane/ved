@@ -476,7 +476,7 @@ mod macos {
                         project.clone(),
                         repository,
                         Path::new("/project"),
-                        cx.weak_entity(),
+                        cx.entity(),
                         window,
                         cx,
                     );
