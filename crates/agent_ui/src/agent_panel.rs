@@ -1,7 +1,7 @@
 use std::{
     cell::Cell,
     fmt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc,
@@ -215,6 +215,60 @@ fn terminal_program_to_report(
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct TerminalId(uuid::Uuid);
+
+/// Where Claude Code keeps its conversations, one folder per project.
+fn claude_projects_dir() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| util::paths::home_dir().join(".claude"))
+        .join("projects")
+}
+
+fn claude_session_exists(projects_dir: &Path, session_id: &str) -> bool {
+    let file_name = format!("{session_id}.jsonl");
+    // No projects folder means Claude Code has never saved a session here.
+    let Ok(project_dirs) = std::fs::read_dir(projects_dir) else {
+        return false;
+    };
+    project_dirs
+        .filter_map(Result::ok)
+        .any(|project_dir| project_dir.path().join(&file_name).is_file())
+}
+
+/// Pins a `claude` init command to the terminal's id as its session, so a
+/// reopened terminal resumes its conversation instead of starting a new one.
+/// Returns `None` for other commands and for ones that already pick a session.
+fn claude_session_init_command(
+    command: &str,
+    session_id: &str,
+    session_exists: bool,
+) -> Option<String> {
+    let command = command.trim();
+    if command.contains([';', '&', '|', '\n']) {
+        return None;
+    }
+    let mut words = command.split_whitespace();
+    let program = words.next()?;
+    if Path::new(program).file_name()? != "claude" {
+        return None;
+    }
+    let picks_session = words.any(|word| {
+        matches!(
+            word,
+            "-r" | "--resume" | "-c" | "--continue" | "--session-id" | "-p" | "--print"
+        ) || word.starts_with("--resume=")
+            || word.starts_with("--session-id=")
+    });
+    if picks_session {
+        return None;
+    }
+    let flag = if session_exists {
+        "--resume"
+    } else {
+        "--session-id"
+    };
+    Some(format!("{command} {flag} {session_id}"))
+}
 
 impl TerminalId {
     #[cfg(any(test, feature = "test-support"))]
@@ -2184,12 +2238,30 @@ impl AgentPanel {
         self.pending_terminal_spawn = Some(terminal_id);
         let terminal_working_directory = working_directory.clone();
         let init_command = Self::terminal_init_command(run_init_command, cx);
+        // Claude Code keeps its sessions on this machine, so only local terminals can resume them.
+        let pin_claude_session = self.project.read(cx).is_local();
         let terminal_task = self.create_terminal_shell(working_directory, cx);
         let workspace = self.workspace.clone();
         let workspace_id = self.workspace_id;
         let project = self.project.downgrade();
 
         cx.spawn_in(window, async move |this, cx| {
+            let init_command = match init_command {
+                Some(command) if pin_claude_session => {
+                    let session_id = terminal_id.to_key_string();
+                    let session_exists = cx
+                        .background_spawn({
+                            let session_id = session_id.clone();
+                            async move { claude_session_exists(&claude_projects_dir(), &session_id) }
+                        })
+                        .await;
+                    Some(
+                        claude_session_init_command(&command, &session_id, session_exists)
+                            .unwrap_or(command),
+                    )
+                }
+                init_command => init_command,
+            };
             let terminal = match terminal_task.await {
                 Ok(terminal) => terminal,
                 Err(error) => {
@@ -7941,6 +8013,61 @@ mod tests {
                 "the pending marker should be cleared once the terminal lands"
             );
         });
+    }
+
+    #[test]
+    fn test_claude_session_init_command() {
+        let session_id = "6f9619ff-8b86-d011-b42d-00c04fc964ff";
+        assert_eq!(
+            claude_session_init_command(
+                " claude --dangerously-skip-permissions ",
+                session_id,
+                false
+            )
+            .as_deref(),
+            Some(
+                "claude --dangerously-skip-permissions --session-id 6f9619ff-8b86-d011-b42d-00c04fc964ff"
+            )
+        );
+        assert_eq!(
+            claude_session_init_command("/opt/bin/claude", session_id, true).as_deref(),
+            Some("/opt/bin/claude --resume 6f9619ff-8b86-d011-b42d-00c04fc964ff")
+        );
+        for command in [
+            "claude --resume",
+            "claude -c",
+            "claude --session-id=abc",
+            "claude -p hello",
+            "cd app && claude",
+            "codex",
+            "claudette",
+        ] {
+            assert_eq!(
+                claude_session_init_command(command, session_id, true),
+                None,
+                "{command:?} should run unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn test_claude_session_exists() {
+        let projects_dir = tempfile::tempdir().unwrap();
+        let session_id = "6f9619ff-8b86-d011-b42d-00c04fc964ff";
+        assert!(!claude_session_exists(projects_dir.path(), session_id));
+        assert!(!claude_session_exists(
+            &projects_dir.path().join("missing"),
+            session_id
+        ));
+
+        let project_dir = projects_dir.path().join("-Users-me-project");
+        std::fs::create_dir(&project_dir).unwrap();
+        std::fs::write(project_dir.join(format!("{session_id}.jsonl")), "{}").unwrap();
+        assert!(claude_session_exists(projects_dir.path(), session_id));
+        assert!(!claude_session_exists(
+            projects_dir.path(),
+            "00000000-0000-0000-0000-000000000000"
+        ));
     }
 
     #[gpui::test]
