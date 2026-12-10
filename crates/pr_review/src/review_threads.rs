@@ -2594,6 +2594,84 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_going_back_after_jumping_out_returns_to_the_pull_request(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = open_fixture(cx).await;
+        view.update_in(cx, |view, window, cx| view.set_tab(Tab::Files, window, cx));
+        cx.run_until_parked();
+        let selected_row = view.update_in(cx, |view, window, cx| {
+            let snapshot = view.multibuffer.read(cx).snapshot(cx);
+            let row = visible_rows(&view.threads, &snapshot)
+                [&("src/lib.rs".to_string(), DiffSide::Right, 4)];
+            view.diff_editor.update(cx, |editor, cx| {
+                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                    selections.select_ranges([Point::new(row, 0)..Point::new(row, 0)])
+                });
+            });
+            row
+        });
+        let workspace = view.read_with(cx, |view, _| view.workspace.upgrade().unwrap());
+        let lib_rs = workspace.read_with(cx, |workspace, cx| {
+            let worktree = workspace.project().read(cx).worktrees(cx).next().unwrap();
+            ProjectPath {
+                worktree_id: worktree.read(cx).id(),
+                path: RelPath::from_unix_str("src/lib.rs").unwrap().into_arc(),
+            }
+        });
+
+        jump_away_and_back(&workspace, &view, &lib_rs, cx).await;
+        view.read_with(cx, |view, cx| {
+            assert!(view.tab == Tab::Files);
+            let snapshot = view.multibuffer.read(cx).snapshot(cx);
+            let head = view.diff_editor.read(cx).selections.newest_anchor().head();
+            assert_eq!(head.to_point(&snapshot).row, selected_row);
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            view.set_tab(Tab::Conversation, window, cx)
+        });
+        jump_away_and_back(&workspace, &view, &lib_rs, cx).await;
+        view.read_with(cx, |view, _| assert!(view.tab == Tab::Conversation));
+    }
+
+    /// Opens `path` in the workspace, as a jump to a definition would, then goes back.
+    async fn jump_away_and_back(
+        workspace: &Entity<Workspace>,
+        view: &Entity<PullRequestView>,
+        path: &ProjectPath,
+        cx: &mut VisualTestContext,
+    ) {
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(path.clone(), None, true, window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let left = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<PullRequestView>(cx).is_none()
+        });
+        assert!(left, "the jump should leave the pull request");
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                let pane = workspace.active_pane().downgrade();
+                workspace.go_back(pane, window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let active = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<PullRequestView>(cx)
+        });
+        assert_eq!(
+            active.map(|active| active.entity_id()),
+            Some(view.entity_id()),
+            "going back should return to the pull request"
+        );
+    }
+
+    #[gpui::test]
     async fn test_split_diff_shows_left_threads_and_drafts_in_left_editor(cx: &mut TestAppContext) {
         let (view, cx) = open_split_fixture(cx).await;
         view.update_in(cx, |view, window, cx| view.set_tab(Tab::Files, window, cx));

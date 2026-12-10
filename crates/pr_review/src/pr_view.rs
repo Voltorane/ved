@@ -1,4 +1,5 @@
 use std::{
+    any::Any,
     future::Future,
     path::PathBuf,
     sync::Arc,
@@ -24,7 +25,7 @@ use ui::{
 };
 use util::paths::PathExt as _;
 use workspace::{
-    AppState, MultiWorkspace, OpenMode, OpenOptions, Workspace,
+    AppState, ItemNavHistory, MultiWorkspace, OpenMode, OpenOptions, Workspace,
     item::{Item, ItemEvent},
     notifications::NotificationId,
 };
@@ -161,6 +162,9 @@ pub(crate) enum Tab {
     Files,
 }
 
+/// The navigation history entry of the conversation tab. The files tab uses the diff editor's.
+struct ConversationNavigation;
+
 pub(crate) enum LoadState {
     Loading,
     Loaded,
@@ -193,6 +197,7 @@ pub struct PullRequestView {
     pub(crate) diff_editor: Entity<Editor>,
     /// The left editor while the diff is shown side by side.
     pub(crate) lhs: Option<crate::review_threads::LhsEditor>,
+    nav_history: Option<ItemNavHistory>,
     pub(crate) threads: ThreadsState,
     pub(crate) conversation_composer: Entity<Editor>,
     pub(crate) review_body: Entity<Editor>,
@@ -270,6 +275,7 @@ impl PullRequestView {
             splittable,
             diff_editor,
             lhs: None,
+            nav_history: None,
             threads: ThreadsState::default(),
             conversation_composer,
             review_body,
@@ -1556,6 +1562,55 @@ impl Item for PullRequestView {
 
     fn telemetry_event_text(&self) -> Option<&'static str> {
         None
+    }
+
+    fn set_nav_history(
+        &mut self,
+        nav_history: ItemNavHistory,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Only the right editor joins the history: the left one shows old file versions, which
+        // have no code navigation to jump from.
+        self.diff_editor.update(cx, |editor, _| {
+            editor.set_nav_history(Some(nav_history.clone()))
+        });
+        self.nav_history = Some(nav_history);
+    }
+
+    fn deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tab {
+            Tab::Files => self
+                .diff_editor
+                .update(cx, |editor, cx| editor.deactivated(window, cx)),
+            Tab::Conversation => {
+                if let Some(nav_history) = self.nav_history.as_mut() {
+                    nav_history.push(Some(ConversationNavigation), None, cx);
+                }
+            }
+        }
+    }
+
+    fn navigate(
+        &mut self,
+        data: Arc<dyn Any + Send>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let tab = if data.downcast_ref::<ConversationNavigation>().is_some() {
+            Tab::Conversation
+        } else {
+            Tab::Files
+        };
+        let switched_tab = self.tab != tab;
+        if switched_tab {
+            self.set_tab(tab, window, cx);
+        }
+        let moved = tab == Tab::Files
+            && self
+                .diff_editor
+                .update(cx, |editor, cx| editor.navigate(data, window, cx));
+        switched_tab || moved
     }
 }
 
