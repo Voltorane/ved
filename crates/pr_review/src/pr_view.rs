@@ -337,7 +337,12 @@ impl PullRequestView {
         cx.notify();
     }
 
-    fn checkout(&mut self, _: &CheckoutPullRequest, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn checkout(
+        &mut self,
+        _: &CheckoutPullRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let repo = self.repo.clone();
         let number = self.number;
         let work_dir = self.local.work_dir.clone();
@@ -347,6 +352,7 @@ impl PullRequestView {
             cx,
             move |_| async move { github::checkout_pull_request(&repo, number, &work_dir).await },
             |this, _, cx| {
+                this.threads.invalidate_diff();
                 let message = format!("Checked out pull request #{}", this.number);
                 this.workspace
                     .update(cx, |workspace, cx| {

@@ -7,6 +7,10 @@
 //!   reviews a real pull request through the UI with `gh`: it opens the picker, opens the pull
 //!   request, adds an inline comment, submits a review, replies, resolves, and deletes its comments.
 //!   The submitted review itself stays on the pull request, as GitHub cannot delete reviews.
+//! - `PR_REVIEW_OPEN_DIRS=<dir>[:<dir>…] [PR_REVIEW_OPEN_PR=N]` opens real project directories,
+//!   lists their pull requests and opens the first (or #N), saving what the app drew on its own.
+//! - `PR_REVIEW_REAL_DIRS=<dir>[:<dir>…]` does the listing in a real, on-screen event loop, where
+//!   frames are drawn only when the platform asks for them.
 
 // Setup runs git synchronously before the app starts, so blocking is fine here.
 #![allow(clippy::disallowed_methods)]
@@ -16,7 +20,11 @@ fn main() {}
 
 #[cfg(target_os = "macos")]
 fn main() {
-    if let Ok(target) = std::env::var("PR_REVIEW_LIVE") {
+    if let Ok(dirs) = std::env::var("PR_REVIEW_REAL_DIRS") {
+        macos::run_real(&dirs);
+    } else if let Ok(dirs) = std::env::var("PR_REVIEW_OPEN_DIRS") {
+        macos::run_open(&dirs);
+    } else if let Ok(target) = std::env::var("PR_REVIEW_LIVE") {
         macos::run_live(&target);
     } else if std::env::var("PR_REVIEW_SCREENSHOTS").is_ok() {
         macos::run_fixture();
@@ -103,6 +111,142 @@ mod macos {
         }
     }
 
+    /// Like `wait_until`, but leaves drawing to the app: a window only redraws if something
+    /// invalidated it, which is what the user sees.
+    fn wait_without_drawing(
+        cx: &mut VisualTestAppContext,
+        what: &str,
+        timeout: Duration,
+        mut done: impl FnMut(&mut VisualTestAppContext) -> bool,
+    ) {
+        let start = Instant::now();
+        loop {
+            cx.advance_clock(Duration::from_millis(50));
+            cx.run_until_parked();
+            if done(cx) {
+                println!("ok: {what} ({:.1}s)", start.elapsed().as_secs_f32());
+                return;
+            }
+            assert!(start.elapsed() < timeout, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Saves the last frame the app drew, without forcing a redraw.
+    fn save_drawn_frame(cx: &mut VisualTestAppContext, window: AnyWindowHandle, name: &str) {
+        settle(cx);
+        let image = cx.capture_screenshot(window).expect("screenshot");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/pr_review_screenshots");
+        std::fs::create_dir_all(&dir).expect("screenshot dir");
+        let path = dir.join(format!("{name}.png"));
+        image.save(&path).expect("save screenshot");
+        println!("saved {}", path.display());
+    }
+
+    /// Opens the picker in a real event loop, where frames are drawn only when the platform asks
+    /// for them, and saves what the window last drew once the list has loaded.
+    pub fn run_real(dirs: &str) {
+        let paths = dirs.split(':').map(PathBuf::from).collect::<Vec<_>>();
+        gpui::Application::with_platform(gpui_platform::current_platform(false))
+            .with_assets(assets::Assets)
+            .run(move |cx| {
+                assets::Assets.load_fonts(cx).expect("fonts");
+                settings::init(cx);
+                let app_state = AppState::test(cx);
+                workspace::init(app_state.clone(), cx);
+                editor::init(cx);
+                git::GitHostingProviderRegistry::set_global(
+                    Arc::new(git::GitHostingProviderRegistry::new()),
+                    cx,
+                );
+                git_hosting_providers::init(cx);
+                pr_review::init(cx);
+                let fs: Arc<dyn Fs> = fs::RealFs::new(None, cx.background_executor().clone());
+                let project = Project::local(
+                    app_state.client.clone(),
+                    app_state.managed_resources.clone(),
+                    app_state.user_store.clone(),
+                    app_state.languages.clone(),
+                    fs,
+                    None,
+                    LocalProjectFlags {
+                        init_worktree_trust: false,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                let open_window = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: point(px(0.), px(0.)),
+                            size: size(px(1100.), px(860.)),
+                        })),
+                        ..Default::default()
+                    },
+                    {
+                        let project = project.clone();
+                        move |window, cx| {
+                            let workspace = cx
+                                .new(|cx| Workspace::new(None, project, app_state, window, cx));
+                            cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
+                        }
+                    },
+                );
+                cx.activate(true);
+                cx.spawn(async move |cx| {
+                    let window = open_window.await.expect("window");
+                    let executor = cx.background_executor().clone();
+                    let pause = |millis| executor.timer(Duration::from_millis(millis));
+                    for path in &paths {
+                        project
+                            .update(cx, |project, cx| project.find_or_create_worktree(path, true, cx))
+                            .await
+                            .expect("worktree");
+                    }
+                    while !cx.update(|cx| project.read(cx).active_repository(cx).is_some()) {
+                        pause(100).await;
+                    }
+                    let workspace = window
+                        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+                        .expect("workspace");
+                    window
+                        .update(cx, |_, window, cx| {
+                            let pane = workspace.read(cx).active_pane().focus_handle(cx);
+                            window.focus(&pane, cx);
+                            window.dispatch_action(Box::new(pr_review::OpenPullRequest), cx);
+                        })
+                        .expect("dispatch");
+                    let start = Instant::now();
+                    while cx
+                        .update(|cx| test_support::picker_state(workspace.read(cx), cx))
+                        .is_none()
+                    {
+                        assert!(start.elapsed() < Duration::from_secs(120), "list never loaded");
+                        pause(100).await;
+                    }
+                    println!(
+                        "list loaded after {:.1}s: {:?}",
+                        start.elapsed().as_secs_f32(),
+                        cx.update(|cx| test_support::picker_state(workspace.read(cx), cx))
+                    );
+                    for (delay, name) in [(300, "real_01_after_300ms"), (3000, "real_02_after_3s")] {
+                        pause(delay).await;
+                        let image = window
+                            .update(cx, |_, window, _| window.render_to_image())
+                            .expect("window")
+                            .expect("render");
+                        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("../../target/pr_review_screenshots");
+                        std::fs::create_dir_all(&dir).expect("screenshot dir");
+                        image.save(dir.join(format!("{name}.png"))).expect("save");
+                        println!("saved {name}");
+                    }
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+    }
+
     fn new_app() -> (VisualTestAppContext, Arc<AppState>) {
         let mut cx = VisualTestAppContext::with_asset_source(
             gpui_platform::current_platform(false),
@@ -138,6 +282,15 @@ mod macos {
         fs: Arc<dyn Fs>,
         path: &Path,
     ) -> Entity<Project> {
+        open_project_paths(cx, app_state, fs, &[path])
+    }
+
+    fn open_project_paths(
+        cx: &mut VisualTestAppContext,
+        app_state: &Arc<AppState>,
+        fs: Arc<dyn Fs>,
+        paths: &[&Path],
+    ) -> Entity<Project> {
         let project = cx.update(|cx| {
             Project::local(
                 app_state.client.clone(),
@@ -153,15 +306,95 @@ mod macos {
                 cx,
             )
         });
-        let add_worktree = project.update(cx, |project, cx| {
-            project.find_or_create_worktree(path, true, cx)
-        });
         cx.background_executor.allow_parking();
-        cx.foreground_executor
-            .block_test(add_worktree)
-            .expect("worktree");
+        for path in paths {
+            let add_worktree = project.update(cx, |project, cx| {
+                project.find_or_create_worktree(path, true, cx)
+            });
+            cx.foreground_executor
+                .block_test(add_worktree)
+                .expect("worktree");
+        }
         settle(cx);
         project
+    }
+
+    /// Opens real project directories (colon separated), lists their pull requests and opens
+    /// the first one, reporting how long each step takes.
+    pub fn run_open(dirs: &str) {
+        let paths = dirs.split(':').map(PathBuf::from).collect::<Vec<_>>();
+        let (mut cx, app_state) = new_app();
+        let fs: Arc<dyn Fs> = fs::RealFs::new(None, cx.executor());
+        let project = open_project_paths(
+            &mut cx,
+            &app_state,
+            fs,
+            &paths.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+        );
+        let (window, workspace) = open_window(&mut cx, &app_state, project.clone());
+        let any_window: AnyWindowHandle = window.into();
+        let long = Duration::from_secs(180);
+        wait_until(&mut cx, any_window, "git repository", long, |cx| {
+            cx.read(|cx| project.read(cx).active_repository(cx).is_some())
+        });
+        let repository_dir = cx.read(|cx| {
+            project
+                .read(cx)
+                .active_repository(cx)
+                .map(|repository| repository.read(cx).work_directory_abs_path.clone())
+        });
+        println!("active repository: {repository_dir:?}");
+        window
+            .update(&mut cx, |_, window, cx| {
+                let pane = workspace.read(cx).active_pane().focus_handle(cx);
+                window.focus(&pane, cx);
+            })
+            .expect("focus pane");
+        draw(&mut cx, any_window);
+        cx.dispatch_action(any_window, pr_review::OpenPullRequest);
+        draw(&mut cx, any_window);
+        save_drawn_frame(&mut cx, any_window, "open_00_loading");
+        wait_without_drawing(&mut cx, "pull request list", long, |cx| {
+            cx.read(|cx| test_support::picker_state(workspace.read(cx), cx).is_some())
+        });
+        println!(
+            "picker: {:?}",
+            cx.read(|cx| test_support::picker_state(workspace.read(cx), cx))
+        );
+        save_drawn_frame(&mut cx, any_window, "open_00_loaded_undrawn");
+        save_screenshot(&mut cx, any_window, "open_01_picker");
+        draw(&mut cx, any_window);
+        if let Ok(number) = std::env::var("PR_REVIEW_OPEN_PR") {
+            cx.simulate_input(any_window, &format!("#{number} "));
+            settle(&mut cx);
+            draw(&mut cx, any_window);
+        }
+        cx.simulate_keystrokes(any_window, "enter");
+        wait_until(&mut cx, any_window, "pull request view", long, |cx| {
+            cx.read(|cx| {
+                workspace
+                    .read(cx)
+                    .active_item_as::<PullRequestView>(cx)
+                    .is_some_and(|view| test_support::is_idle(view.read(cx)))
+            })
+        });
+        let view = cx
+            .read(|cx| workspace.read(cx).active_item_as::<PullRequestView>(cx))
+            .expect("view");
+        println!(
+            "opened #{:?}, diff error: {:?}, files differing from working tree: {:?}",
+            cx.read(|cx| view.read(cx).pull_request().map(|pr| pr.number)),
+            cx.read(|cx| test_support::diff_error(view.read(cx))),
+            cx.read(|cx| test_support::files_differing_from_working_tree(view.read(cx)))
+        );
+        save_screenshot(&mut cx, any_window, "open_02_conversation");
+        draw(&mut cx, any_window);
+        cx.dispatch_action(any_window, pr_review::ShowFiles);
+        settle(&mut cx);
+        save_screenshot(&mut cx, any_window, "open_03_files");
+        cx.update_window(any_window, |_, window, _| window.remove_window())
+            .ok();
+        cx.run_until_parked();
     }
 
     fn open_window(

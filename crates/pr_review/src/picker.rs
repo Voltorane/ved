@@ -1,10 +1,16 @@
-use std::sync::Arc;
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
+use anyhow::anyhow;
+use collections::HashMap;
 use fuzzy::StringMatchCandidate;
 use git::GitHostingProviderRegistry;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Task,
-    WeakEntity, Window, rems,
+    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Global,
+    SharedString, Task, WeakEntity, Window, rems,
 };
 use picker::{Picker, PickerDelegate};
 use ui::{HighlightedLabel, ListItem, ListItemSpacing, prelude::*};
@@ -32,8 +38,19 @@ pub(crate) fn open(workspace: &mut Workspace, window: &mut Window, cx: &mut Cont
     });
 }
 
+/// GitHub can take several seconds to list pull requests, so the last list of each repository
+/// is shown right away while a fresh one loads.
+#[derive(Default)]
+struct PullRequestListCache(HashMap<Arc<Path>, (Vec<PullRequestListItem>, bool)>);
+
+impl Global for PullRequestListCache {}
+
+const LIST_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub struct PullRequestPicker {
     pub(crate) picker: Entity<Picker<PullRequestPickerDelegate>>,
+    _load_task: Task<()>,
+    _ticker: Task<()>,
 }
 
 impl PullRequestPicker {
@@ -43,14 +60,24 @@ impl PullRequestPicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let cached = cx
+            .try_global::<PullRequestListCache>()
+            .and_then(|cache| cache.0.get(&local.work_dir))
+            .cloned();
+        let (state, items, multiple_repos) = match cached {
+            Some((items, multiple_repos)) => (LoadState::Loaded, items, multiple_repos),
+            None => (LoadState::Loading, Vec::new(), false),
+        };
         let delegate = PullRequestPickerDelegate {
             local: local.clone(),
             workspace,
-            items: Vec::new(),
+            items,
             matches: Vec::new(),
             selected_index: 0,
-            state: LoadState::Loading,
-            multiple_repos: false,
+            state,
+            multiple_repos,
+            fetch_started: Some(Instant::now()),
+            refresh_error: None,
         };
         let picker = cx.new(|cx| {
             Picker::uniform_list(delegate, window, cx)
@@ -61,6 +88,7 @@ impl PullRequestPicker {
             .detach();
 
         let registry = GitHostingProviderRegistry::default_global(cx);
+        let work_dir = local.work_dir.clone();
         let load = cx.background_spawn(async move {
             let repos = github_repos(&local.work_dir, registry).await?;
             let lists = futures::future::join_all(
@@ -83,26 +111,65 @@ impl PullRequestPicker {
             sort_items(&mut items);
             anyhow::Ok((items, repos.len() > 1))
         });
+        let timeout = cx.background_executor().timer(LIST_TIMEOUT);
         let picker_handle = picker.downgrade();
-        cx.spawn_in(window, async move |_, cx| {
-            let result = load.await;
-            picker_handle.update_in(cx, |picker, window, cx| {
-                match result {
-                    Ok((items, multiple_repos)) => {
-                        picker.delegate.state = LoadState::Loaded;
-                        picker.delegate.items = items;
-                        picker.delegate.multiple_repos = multiple_repos;
-                    }
-                    Err(error) => {
-                        picker.delegate.state = LoadState::Failed(error.to_string().into());
-                    }
-                }
-                picker.refresh(window, cx);
+        let load_task = cx.spawn_in(window, async move |_, cx| {
+            let result = futures_lite::future::or(load, async move {
+                timeout.await;
+                Err(anyhow!(
+                    "GitHub did not list the pull requests within {} seconds",
+                    LIST_TIMEOUT.as_secs()
+                ))
             })
-        })
-        .detach_and_log_err(cx);
+            .await;
+            picker_handle
+                .update_in(cx, |picker, window, cx| {
+                    let delegate = &mut picker.delegate;
+                    delegate.fetch_started = None;
+                    match result {
+                        Ok((items, multiple_repos)) => {
+                            cx.default_global::<PullRequestListCache>()
+                                .0
+                                .insert(work_dir, (items.clone(), multiple_repos));
+                            delegate.state = LoadState::Loaded;
+                            delegate.items = items;
+                            delegate.multiple_repos = multiple_repos;
+                            delegate.refresh_error = None;
+                        }
+                        Err(error) => {
+                            let message = SharedString::from(error.to_string());
+                            if matches!(delegate.state, LoadState::Loaded) {
+                                delegate.refresh_error = Some(message);
+                            } else {
+                                delegate.state = LoadState::Failed(message);
+                            }
+                        }
+                    }
+                    picker.refresh(window, cx);
+                })
+                .log_err();
+        });
+        let ticker_picker = picker.downgrade();
+        let ticker = cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let fetching = ticker_picker
+                    .update(cx, |picker, cx| {
+                        cx.notify();
+                        picker.delegate.fetch_started.is_some()
+                    })
+                    .unwrap_or(false);
+                if !fetching {
+                    break;
+                }
+            }
+        });
 
-        Self { picker }
+        Self {
+            picker,
+            _load_task: load_task,
+            _ticker: ticker,
+        }
     }
 }
 
@@ -151,6 +218,10 @@ pub struct PullRequestPickerDelegate {
     selected_index: usize,
     pub(crate) state: LoadState,
     multiple_repos: bool,
+    /// When the list being fetched from GitHub was requested, while it is in flight.
+    fetch_started: Option<Instant>,
+    /// Why refreshing a cached list failed; the cached list stays visible.
+    refresh_error: Option<SharedString>,
 }
 
 fn title_with_number(item: &PullRequestListItem) -> String {
@@ -179,6 +250,40 @@ impl PickerDelegate for PullRequestPickerDelegate {
 
     fn match_count(&self) -> usize {
         self.matches.len()
+    }
+
+    fn render_footer(
+        &self,
+        _: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<AnyElement> {
+        let (message, color) = if let Some(started) = self.fetch_started {
+            let seconds = started.elapsed().as_secs();
+            let action = if self.items.is_empty() {
+                "Fetching pull requests from GitHub…"
+            } else {
+                "Refreshing from GitHub…"
+            };
+            let message = if seconds > 0 {
+                format!("{action} {seconds}s")
+            } else {
+                action.to_string()
+            };
+            (message, Color::Muted)
+        } else if let Some(error) = &self.refresh_error {
+            (format!("Couldn't refresh: {error}"), Color::Error)
+        } else {
+            return None;
+        };
+        Some(
+            h_flex()
+                .px_2()
+                .py_1()
+                .border_t_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(Label::new(message).size(LabelSize::Small).color(color))
+                .into_any_element(),
+        )
     }
 
     fn selected_index(&self) -> usize {

@@ -279,6 +279,15 @@ pub fn picker_state(workspace: &Workspace, cx: &App) -> Option<Result<usize, Str
     }
 }
 
+/// How many of the diff's files show the pull request's blob rather than the working tree, out
+/// of all files.
+pub fn files_differing_from_working_tree(view: &PullRequestView) -> (usize, usize) {
+    (
+        view.threads.files_differing_from_working_tree(),
+        view.threads.files.len(),
+    )
+}
+
 /// Whether the view has loaded its pull request and diff and has no request in flight.
 pub fn is_idle(view: &PullRequestView) -> bool {
     view.pull_request.is_some()

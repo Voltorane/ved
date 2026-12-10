@@ -63,6 +63,9 @@ pub(crate) struct LoadedFile {
     pub(crate) is_binary: bool,
     old_line_count: u32,
     new_line_count: u32,
+    /// The new side has content that the working tree does not match, so it shows the PR's
+    /// blob and code navigation is unavailable.
+    differs_from_working_tree: bool,
 }
 
 impl LoadedFile {
@@ -129,6 +132,19 @@ impl ThreadsState {
     /// failed, no thread is, so the conversation tab lists them all.
     pub(crate) fn is_placed(&self, thread_id: &str) -> bool {
         matches!(self.diff_state, DiffState::Loaded) && self.thread_blocks.contains_key(thread_id)
+    }
+
+    /// Makes the next pull request update rebuild the diff even if its commits are unchanged,
+    /// e.g. after a checkout changed which files match the working tree.
+    pub(crate) fn invalidate_diff(&mut self) {
+        self.loaded_commits = None;
+    }
+
+    pub(crate) fn files_differing_from_working_tree(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|file| file.differs_from_working_tree)
+            .count()
     }
 
     pub(crate) fn edit_editor(&self, comment_id: &str) -> Option<Entity<Editor>> {
@@ -338,6 +354,60 @@ impl language::File for PrBlob {
     }
 }
 
+struct BuiltFile {
+    path: String,
+    buffer: Entity<Buffer>,
+    diff: Entity<BufferDiff>,
+    status: FileStatus,
+    is_binary: bool,
+    differs_from_working_tree: bool,
+}
+
+/// Opens the project buffer for `path` if the working tree has exactly the pull request's new
+/// content, so the diff gets the project's language servers. Clean buffers are reloaded first,
+/// since a checkout may have just changed the file on disk.
+async fn matching_working_tree_buffer(
+    project: &Entity<Project>,
+    repository: &Entity<project::git_store::Repository>,
+    path: &RelPath,
+    new_text: &str,
+    cx: &mut AsyncWindowContext,
+) -> Option<Entity<Buffer>> {
+    let project_path = cx
+        .update(|_, cx| {
+            repository.read(cx).repo_path_to_project_path(
+                &git::repository::RepoPath::from_rel_path(path),
+                cx,
+            )
+        })
+        .ok()??;
+    let exists = cx
+        .update(|_, cx| project.read(cx).entry_for_path(&project_path, cx).is_some())
+        .ok()?;
+    if !exists {
+        return None;
+    }
+    let buffer = project
+        .update(cx, |project, cx| project.open_buffer(project_path, cx))
+        .await
+        .log_err()?;
+    let mut expected = new_text.to_string();
+    LineEnding::normalize(&mut expected);
+    let matches = |buffer: &Entity<Buffer>, cx: &mut AsyncWindowContext| {
+        cx.update(|_, cx| buffer.read(cx).text() == expected).unwrap_or(false)
+    };
+    if matches(&buffer, cx) {
+        return Some(buffer);
+    }
+    let reload = cx
+        .update(|_, cx| {
+            buffer.update(cx, |buffer, cx| (!buffer.is_dirty()).then(|| buffer.reload(cx)))
+        })
+        .ok()??;
+    reload.await.ok()?;
+    matches(&buffer, cx).then_some(buffer)
+}
+
 async fn build_buffer(
     mut text: String,
     file: Arc<dyn language::File>,
@@ -446,7 +516,14 @@ impl Addon for PrDiffAddon {
     ) -> Option<AnyElement> {
         let view_entity = self.view.upgrade()?;
         let view = view_entity.read(cx);
-        let path = buffer.file()?.path().as_unix_str().to_string();
+        let buffer_id = buffer.remote_id();
+        let path = view
+            .threads
+            .files
+            .iter()
+            .find(|file| file.buffer_id == buffer_id)?
+            .path
+            .clone();
         let pull_request = view.pull_request.as_ref()?;
         let changed_file = pull_request.files.iter().find(|file| file.path == path)?;
         let viewed = view.threads.is_viewed(changed_file);
@@ -630,6 +707,8 @@ impl PullRequestView {
                 })
         };
         let language_registry = self.language_registry.clone();
+        let project = self.project.clone();
+        let repository = self.local.repository.clone();
         self.threads.diff_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 let diff = load.await?;
@@ -643,24 +722,52 @@ impl PullRequestView {
                         .find(|changed| changed.path == file.path)
                         .map(|changed| changed.change_type);
                     let status = file_status(&file, change);
-                    let blob = Arc::new(PrBlob {
-                        path,
-                        worktree_id,
-                        is_deleted: file.new_text.is_none() && !file.is_binary,
-                    }) as Arc<dyn language::File>;
-                    let new_text = if file.is_binary {
-                        "(binary file not shown)".to_string()
-                    } else {
-                        file.new_text.clone().unwrap_or_default()
+                    let working_tree_buffer = match (&file.new_text, file.is_binary) {
+                        (Some(new_text), false) => {
+                            matching_working_tree_buffer(
+                                &project,
+                                &repository,
+                                &path,
+                                new_text,
+                                cx,
+                            )
+                            .await
+                        }
+                        _ => None,
                     };
-                    let buffer = build_buffer(new_text, blob, &language_registry, cx).await?;
+                    let differs_from_working_tree = file.new_text.is_some()
+                        && !file.is_binary
+                        && working_tree_buffer.is_none();
+                    let buffer = match working_tree_buffer {
+                        Some(buffer) => buffer,
+                        None => {
+                            let blob = Arc::new(PrBlob {
+                                path,
+                                worktree_id,
+                                is_deleted: file.new_text.is_none() && !file.is_binary,
+                            }) as Arc<dyn language::File>;
+                            let new_text = if file.is_binary {
+                                "(binary file not shown)".to_string()
+                            } else {
+                                file.new_text.clone().unwrap_or_default()
+                            };
+                            build_buffer(new_text, blob, &language_registry, cx).await?
+                        }
+                    };
                     let old_text = if file.is_binary {
                         Some("(binary file not shown)".to_string())
                     } else {
                         file.old_text.clone()
                     };
                     let diff = build_buffer_diff(old_text, &buffer, &language_registry, cx).await?;
-                    loaded.push((file.path, buffer, diff, status, file.is_binary));
+                    loaded.push(BuiltFile {
+                        path: file.path,
+                        buffer,
+                        diff,
+                        status,
+                        is_binary: file.is_binary,
+                        differs_from_working_tree,
+                    });
                 }
                 anyhow::Ok(loaded)
             }
@@ -697,11 +804,7 @@ impl PullRequestView {
         }
     }
 
-    fn set_diff(
-        &mut self,
-        loaded: Vec<(String, Entity<Buffer>, Entity<BufferDiff>, FileStatus, bool)>,
-        cx: &mut Context<Self>,
-    ) {
+    fn set_diff(&mut self, loaded: Vec<BuiltFile>, cx: &mut Context<Self>) {
         let drafts = std::mem::take(&mut self.threads.drafts);
         if !drafts.is_empty() {
             let draft_blocks = drafts.iter().map(|draft| draft.block_id).collect();
@@ -719,7 +822,15 @@ impl PullRequestView {
         };
         let context_lines = multibuffer_context_lines(cx).max(GITHUB_CONTEXT_LINES);
         let mut to_fold = Vec::new();
-        for (path, buffer, diff, status, is_binary) in loaded {
+        for BuiltFile {
+            path,
+            buffer,
+            diff,
+            status,
+            is_binary,
+            differs_from_working_tree,
+        } in loaded
+        {
             let snapshot = buffer.read(cx).snapshot();
             let diff_snapshot = diff.read(cx).snapshot(cx);
             let mut ranges = diff_snapshot
@@ -779,6 +890,7 @@ impl PullRequestView {
                 is_binary,
                 old_line_count,
                 new_line_count,
+                differs_from_working_tree,
             });
         }
         if !to_fold.is_empty() {
@@ -933,8 +1045,45 @@ impl PullRequestView {
                         .filter(|thread| !self.threads.is_placed(&thread.id))
                         .count()
                 });
+                let differing = self.threads.files_differing_from_working_tree();
                 v_flex()
                     .size_full()
+                    .when(differing > 0, |this| {
+                        this.child(
+                            h_flex()
+                                .px_3()
+                                .py_1()
+                                .gap_2()
+                                .border_b_1()
+                                .border_color(cx.theme().colors().border_variant)
+                                .child(
+                                    Icon::new(IconName::Info)
+                                        .size(IconSize::Small)
+                                        .color(Color::Muted),
+                                )
+                                .child(
+                                    Label::new(if differing == 1 {
+                                        "Code navigation is off in 1 file that differs from your checkout".to_string()
+                                    } else {
+                                        format!("Code navigation is off in {differing} files that differ from your checkout")
+                                    })
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new("pr-review-banner-checkout", "Checkout")
+                                        .label_size(LabelSize::Small)
+                                        .disabled(self.busy.is_some())
+                                        .tooltip(Tooltip::text(
+                                            "Check out this pull request in the current repository",
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.checkout(&crate::CheckoutPullRequest, window, cx)
+                                        })),
+                                ),
+                        )
+                    })
                     .when(unplaced > 0, |this| {
                         this.child(
                             h_flex()
@@ -2093,11 +2242,20 @@ mod tests {
         diff: PrDiff,
         cx: &mut TestAppContext,
     ) -> (Entity<PullRequestView>, &mut VisualTestContext) {
+        open_view_with_working_tree(pull_request, diff, "one\n2\nthree\nfour\nfive\n", cx).await
+    }
+
+    async fn open_view_with_working_tree<'a>(
+        pull_request: PullRequest,
+        diff: PrDiff,
+        lib_rs: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<PullRequestView>, &'a mut VisualTestContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
             path!("/project"),
-            json!({ ".git": {}, "src": { "lib.rs": "one\n2\nthree\nfour\nfive\n" } }),
+            json!({ ".git": {}, "src": { "lib.rs": lib_rs } }),
         )
         .await;
         let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
@@ -2133,6 +2291,50 @@ mod tests {
         });
         cx.run_until_parked();
         (view, cx)
+    }
+
+    fn lib_rs_disk_state(view: &PullRequestView, cx: &App) -> DiskState {
+        let file = view
+            .threads
+            .files
+            .iter()
+            .find(|file| file.path == "src/lib.rs")
+            .expect("src/lib.rs in diff");
+        let buffer = view
+            .multibuffer
+            .read(cx)
+            .buffer(file.buffer_id)
+            .expect("buffer");
+        buffer.read(cx).file().expect("file").disk_state()
+    }
+
+    #[gpui::test]
+    async fn test_diff_uses_working_tree_files_that_match(cx: &mut TestAppContext) {
+        let (view, cx) = open_fixture(cx).await;
+        view.read_with(cx, |view, cx| {
+            assert!(matches!(view.threads.diff_state, DiffState::Loaded));
+            assert!(matches!(
+                lib_rs_disk_state(view, cx),
+                DiskState::Present { .. }
+            ));
+            assert_eq!(view.threads.files_differing_from_working_tree(), 0);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_diff_keeps_the_blob_when_working_tree_differs(cx: &mut TestAppContext) {
+        let (pull_request, diff) = fixture();
+        let (view, cx) =
+            open_view_with_working_tree(pull_request, diff, "one\ntwo\nthree\n", cx).await;
+        view.read_with(cx, |view, cx| {
+            assert!(matches!(view.threads.diff_state, DiffState::Loaded));
+            assert!(matches!(
+                lib_rs_disk_state(view, cx),
+                DiskState::Historic { .. }
+            ));
+            assert_eq!(view.threads.files_differing_from_working_tree(), 1);
+            assert!(view.threads.is_placed("T_right"));
+        });
     }
 
     #[gpui::test]
