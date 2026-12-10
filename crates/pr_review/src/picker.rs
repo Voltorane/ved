@@ -252,11 +252,7 @@ impl PickerDelegate for PullRequestPickerDelegate {
         self.matches.len()
     }
 
-    fn render_footer(
-        &self,
-        _: &mut Window,
-        cx: &mut Context<Picker<Self>>,
-    ) -> Option<AnyElement> {
+    fn render_footer(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
         let (message, color) = if let Some(started) = self.fetch_started {
             let seconds = started.elapsed().as_secs();
             let action = if self.items.is_empty() {

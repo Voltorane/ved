@@ -412,10 +412,9 @@ async fn matching_working_tree_buffer(
 ) -> Option<Entity<Buffer>> {
     let project_path = cx
         .update(|_, cx| {
-            repository.read(cx).repo_path_to_project_path(
-                &git::repository::RepoPath::from_rel_path(path),
-                cx,
-            )
+            repository
+                .read(cx)
+                .repo_path_to_project_path(&git::repository::RepoPath::from_rel_path(path), cx)
         })
         .ok()??;
     let exists = cx
@@ -431,14 +430,17 @@ async fn matching_working_tree_buffer(
     let mut expected = new_text.to_string();
     LineEnding::normalize(&mut expected);
     let matches = |buffer: &Entity<Buffer>, cx: &mut AsyncWindowContext| {
-        cx.update(|_, cx| buffer.read(cx).text() == expected).unwrap_or(false)
+        cx.update(|_, cx| buffer.read(cx).text() == expected)
+            .unwrap_or(false)
     };
     if matches(&buffer, cx) {
         return Some(buffer);
     }
     let reload = cx
         .update(|_, cx| {
-            buffer.update(cx, |buffer, cx| (!buffer.is_dirty()).then(|| buffer.reload(cx)))
+            buffer.update(cx, |buffer, cx| {
+                (!buffer.is_dirty()).then(|| buffer.reload(cx))
+            })
         })
         .ok()??;
     reload.await.ok()?;
@@ -649,35 +651,35 @@ fn configure_comment_editor(
 ) {
     editor.set_external_diff_review(true, cx);
     editor.register_addon(PrDiffAddon { view: view.clone() });
-        editor.set_custom_context_menu(move |_, _, window, cx| {
-            let view = view.clone();
-            Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                let add_view = view.clone();
-                let open_view = view;
-                menu.entry(
-                    "Add Comment on Selection",
-                    Some(Box::new(AddComment)),
-                    move |window, cx| {
-                        add_view
-                            .update(cx, |view, cx| {
-                                view.add_comment_action(&AddComment, window, cx)
-                            })
-                            .ok();
-                    },
-                )
-                .entry(
-                    "Open File in Working Tree",
-                    Some(Box::new(OpenFile)),
-                    move |window, cx| {
-                        open_view
-                            .update(cx, |view, cx| view.open_file(&OpenFile, window, cx))
-                            .ok();
-                    },
-                )
-                .separator()
-                .action("Copy", Box::new(editor::actions::Copy))
-            }))
-        });
+    editor.set_custom_context_menu(move |_, _, window, cx| {
+        let view = view.clone();
+        Some(ContextMenu::build(window, cx, move |menu, _, _| {
+            let add_view = view.clone();
+            let open_view = view;
+            menu.entry(
+                "Add Comment on Selection",
+                Some(Box::new(AddComment)),
+                move |window, cx| {
+                    add_view
+                        .update(cx, |view, cx| {
+                            view.add_comment_action(&AddComment, window, cx)
+                        })
+                        .ok();
+                },
+            )
+            .entry(
+                "Open File in Working Tree",
+                Some(Box::new(OpenFile)),
+                move |window, cx| {
+                    open_view
+                        .update(cx, |view, cx| view.open_file(&OpenFile, window, cx))
+                        .ok();
+                },
+            )
+            .separator()
+            .action("Copy", Box::new(editor::actions::Copy))
+        }))
+    });
 }
 
 pub(crate) fn new_composer(placeholder: &str, window: &mut Window, cx: &mut App) -> Entity<Editor> {
@@ -780,20 +782,13 @@ impl PullRequestView {
                     let status = file_status(&file, change);
                     let working_tree_buffer = match (&file.new_text, file.is_binary) {
                         (Some(new_text), false) => {
-                            matching_working_tree_buffer(
-                                &project,
-                                &repository,
-                                &path,
-                                new_text,
-                                cx,
-                            )
-                            .await
+                            matching_working_tree_buffer(&project, &repository, &path, new_text, cx)
+                                .await
                         }
                         _ => None,
                     };
-                    let differs_from_working_tree = file.new_text.is_some()
-                        && !file.is_binary
-                        && working_tree_buffer.is_none();
+                    let differs_from_working_tree =
+                        file.new_text.is_some() && !file.is_binary && working_tree_buffer.is_none();
                     let buffer = match working_tree_buffer {
                         Some(buffer) => buffer,
                         None => {
@@ -863,7 +858,9 @@ impl PullRequestView {
     fn set_diff(&mut self, loaded: Vec<BuiltFile>, cx: &mut Context<Self>) {
         let drafts = std::mem::take(&mut self.threads.drafts);
         self.remove_blocks(
-            drafts.iter().map(|draft| (draft.editor_side, draft.block_id)),
+            drafts
+                .iter()
+                .map(|draft| (draft.editor_side, draft.block_id)),
             cx,
         );
         self.remove_all_blocks(cx);
@@ -1069,7 +1066,9 @@ impl PullRequestView {
         }
         let drafts = std::mem::take(&mut self.threads.drafts);
         self.remove_blocks(
-            drafts.iter().map(|draft| (draft.editor_side, draft.block_id)),
+            drafts
+                .iter()
+                .map(|draft| (draft.editor_side, draft.block_id)),
             cx,
         );
         self.remove_all_blocks(cx);
@@ -1264,6 +1263,24 @@ impl PullRequestView {
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.checkout(&crate::CheckoutPullRequest, window, cx)
                                         })),
+                                )
+                                .child(
+                                    Button::new(
+                                        "pr-review-banner-worktree",
+                                        "Check Out in New Worktree",
+                                    )
+                                    .label_size(LabelSize::Small)
+                                    .disabled(self.busy.is_some())
+                                    .tooltip(Tooltip::text(
+                                        "Check out this pull request in a separate worktree and open it",
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.checkout_in_worktree(
+                                            &crate::CheckoutPullRequestInWorktree,
+                                            window,
+                                            cx,
+                                        )
+                                    })),
                                 ),
                         )
                     })
@@ -2577,9 +2594,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_split_diff_shows_left_threads_and_drafts_in_left_editor(
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_split_diff_shows_left_threads_and_drafts_in_left_editor(cx: &mut TestAppContext) {
         let (view, cx) = open_split_fixture(cx).await;
         view.update_in(cx, |view, window, cx| view.set_tab(Tab::Files, window, cx));
         cx.run_until_parked();

@@ -92,7 +92,7 @@ async fn has_commit(work_dir: &Path, oid: &str) -> bool {
     .is_ok()
 }
 
-async fn ensure_commits(
+pub(crate) async fn ensure_commits(
     work_dir: &Path,
     repo: &GithubRepo,
     number: u64,

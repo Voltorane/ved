@@ -38,6 +38,8 @@ actions!(
         CancelComment,
         /// Checks out the pull request branch locally.
         CheckoutPullRequest,
+        /// Checks out the pull request into a new git worktree and opens it.
+        CheckoutPullRequestInWorktree,
         /// Opens the pull request on GitHub.
         OpenInBrowser,
         /// Shows the pull request description and conversation.

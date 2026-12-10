@@ -1,6 +1,11 @@
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, bail};
 use collections::{HashMap, HashSet};
 use editor::{DiffStyleControls, Editor, EditorEvent, MultiBuffer, SplittableEditor};
 use gpui::{
@@ -9,29 +14,134 @@ use gpui::{
 };
 use language::{Capability, LanguageRegistry};
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
-use project::Project;
+use project::{Project, project_settings::ProjectSettings};
+use settings::Settings as _;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use time_format::TimestampFormat;
 use ui::{
     Avatar, CommonAnimationExt as _, ContextMenu, Divider, PopoverMenu, Tooltip,
     WithScrollbar as _, prelude::*,
 };
+use util::paths::PathExt as _;
 use workspace::{
-    Workspace,
+    AppState, MultiWorkspace, OpenMode, OpenOptions, Workspace,
     item::{Item, ItemEvent},
+    notifications::NotificationId,
 };
 
 use crate::{
-    CheckoutPullRequest, LocalRepository, OpenInBrowser, Refresh, ShowConversation, ShowFiles,
-    SubmitReview,
+    CheckoutPullRequest, CheckoutPullRequestInWorktree, LocalRepository, OpenInBrowser, Refresh,
+    ShowConversation, ShowFiles, SubmitReview,
     github::{
         self, Actor, CheckStatus, CommentMode, DiffSide, GithubRepo, IssueComment, MergeMethod,
-        Mergeable,
-        PullRequest, PullRequestState, Review, ReviewDecision, ReviewEvent, ReviewState,
+        Mergeable, PullRequest, PullRequestState, Review, ReviewDecision, ReviewEvent, ReviewState,
         author_login,
     },
+    pr_diff,
     review_threads::{ComposerTarget, ThreadsState},
 };
+
+/// A pull request being checked out into a linked worktree of its repository.
+struct PullRequestWorktree {
+    local: LocalRepository,
+    repo: GithubRepo,
+    pull_request: Arc<PullRequest>,
+    path: PathBuf,
+    app_state: Arc<AppState>,
+    requesting_window: Option<gpui::WindowHandle<MultiWorkspace>>,
+}
+
+impl PullRequestWorktree {
+    const REPOSITORY_TIMEOUT: Duration = Duration::from_secs(60);
+
+    async fn open(self, cx: &mut gpui::AsyncWindowContext) -> Result<()> {
+        let pull_request = &self.pull_request;
+        let number = pull_request.number;
+        // An existing worktree is reused: `gh pr checkout` below moves it to the latest commit.
+        if !self.app_state.fs.is_dir(&self.path).await {
+            pr_diff::ensure_commits(
+                &self.local.work_dir,
+                &self.repo,
+                number,
+                &pull_request.base_ref_name,
+                &pull_request.base_ref_oid,
+                &pull_request.head_ref_oid,
+            )
+            .await?;
+            self.local
+                .repository
+                .update(cx, |repository, _| {
+                    repository.create_worktree_detached(
+                        self.path.clone(),
+                        pull_request.head_ref_oid.clone(),
+                    )
+                })
+                .await
+                .context("worktree creation was canceled")?
+                .with_context(|| {
+                    format!("failed to create a worktree at {}", self.path.display())
+                })?;
+        }
+        // Without a branch the worktree stays at the pull request's commit, which is still fine
+        // for reviewing, e.g. when the branch is checked out in another worktree.
+        let branch_error = github::checkout_pull_request(&self.repo, number, &self.path)
+            .await
+            .err();
+
+        let open = cx.update(|_, cx| {
+            workspace::open_paths(
+                std::slice::from_ref(&self.path),
+                self.app_state.clone(),
+                OpenOptions {
+                    requesting_window: self.requesting_window,
+                    open_mode: OpenMode::Activate,
+                    ..OpenOptions::default()
+                },
+                cx,
+            )
+        })?;
+        let opened = open.await?;
+        let workspace = opened.workspace;
+        let started = Instant::now();
+        let local = loop {
+            let local =
+                cx.update(|_, cx| crate::active_local_repository(workspace.read(cx), cx).ok())?;
+            if let Some(local) = local {
+                break local;
+            }
+            if started.elapsed() > Self::REPOSITORY_TIMEOUT {
+                bail!(
+                    "{} was opened, but Zed didn't find its git repository",
+                    self.path.display()
+                );
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+        };
+
+        let path = self.path.compact();
+        let message = match &branch_error {
+            None => format!("Checked out pull request #{number} in {}", path.display()),
+            Some(error) => format!(
+                "Opened pull request #{number} at its commit in {}, without its branch: {error:#}",
+                path.display()
+            ),
+        };
+        let repo = self.repo.clone();
+        opened.window.update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                crate::open_pull_request(workspace, local, repo, number, window, cx);
+                workspace.show_toast(
+                    workspace::Toast::new(NotificationId::unique::<PullRequestWorktree>(), message)
+                        .autohide(),
+                    cx,
+                );
+            });
+        })?;
+        Ok(())
+    }
+}
 
 pub(crate) fn format_relative_time(timestamp: &str) -> String {
     let Ok(timestamp) = OffsetDateTime::parse(timestamp, &Rfc3339) else {
@@ -383,6 +493,59 @@ impl PullRequestView {
         );
     }
 
+    /// Checks the pull request out into its own linked worktree, next to the repository, and
+    /// opens it with this pull request, so code navigation works in every file of the diff.
+    pub(crate) fn checkout_in_worktree(
+        &mut self,
+        _: &CheckoutPullRequestInWorktree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pull_request) = self.pull_request.clone() else {
+            return;
+        };
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let worktree_directory = &ProjectSettings::get_global(cx).git.worktree_directory;
+        let worktree_path = match self
+            .local
+            .repository
+            .read(cx)
+            .path_for_new_linked_worktree(&format!("pr-{}", self.number), worktree_directory)
+        {
+            Ok(path) => path,
+            Err(error) => {
+                self.show_error(error, cx);
+                return;
+            }
+        };
+        let worktree = PullRequestWorktree {
+            local: self.local.clone(),
+            repo: self.repo.clone(),
+            pull_request,
+            path: worktree_path,
+            app_state: workspace.read(cx).app_state().clone(),
+            requesting_window: window.window_handle().downcast::<MultiWorkspace>(),
+        };
+        self.busy = Some("Creating worktree…".into());
+        cx.notify();
+        self.mutation_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = worktree.open(cx).await;
+            this.update(cx, |this, cx| {
+                this.busy = None;
+                if let Err(error) = result {
+                    this.show_error(error, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     fn toggle_review_panel(
         &mut self,
         _: &SubmitReview,
@@ -661,6 +824,25 @@ impl PullRequestView {
                                         .ok();
                                 },
                             );
+                        }
+                        if is_open {
+                            let view = view.clone();
+                            menu = menu
+                                .entry(
+                                    "Check Out in New Worktree",
+                                    Some(Box::new(CheckoutPullRequestInWorktree)),
+                                    move |window, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.checkout_in_worktree(
+                                                &CheckoutPullRequestInWorktree,
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                        .ok();
+                                    },
+                                )
+                                .separator();
                         }
                         let url = pull_request.url.clone();
                         menu = menu.entry("Copy Link", None, move |_, cx| {
@@ -1422,6 +1604,7 @@ impl Render for PullRequestView {
             .on_action(cx.listener(Self::show_conversation))
             .on_action(cx.listener(Self::show_files))
             .on_action(cx.listener(Self::checkout))
+            .on_action(cx.listener(Self::checkout_in_worktree))
             .on_action(cx.listener(Self::toggle_review_panel))
             .on_action(cx.listener(Self::add_comment_action))
             .on_action(cx.listener(Self::next_thread))
