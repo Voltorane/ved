@@ -53,6 +53,9 @@ pub struct TerminalThreadMetadata {
     pub title: SharedString,
     pub custom_title: Option<SharedString>,
     pub created_at: DateTime<Utc>,
+    /// When the user last pressed Enter in the terminal, or where the sidebar
+    /// placed it when the user reordered it.
+    pub interacted_at: Option<DateTime<Utc>>,
     pub worktree_paths: WorktreePaths,
     pub remote_connection: Option<RemoteConnectionOptions>,
     pub working_directory: Option<PathBuf>,
@@ -285,6 +288,24 @@ impl TerminalThreadMetadataStore {
         cx.notify();
     }
 
+    pub fn update_interacted_at(
+        &mut self,
+        terminal_id: TerminalId,
+        time: DateTime<Utc>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(metadata) = self.entry(terminal_id) else {
+            return;
+        };
+        self.save(
+            TerminalThreadMetadata {
+                interacted_at: Some(time),
+                ..metadata.clone()
+            },
+            cx,
+        );
+    }
+
     pub fn rename_terminal(
         &mut self,
         terminal_id: TerminalId,
@@ -508,6 +529,9 @@ impl Domain for TerminalThreadMetadataDb {
         sql!(
             ALTER TABLE sidebar_terminal_threads ADD COLUMN delta_clones TEXT;
         ),
+        sql!(
+            ALTER TABLE sidebar_terminal_threads ADD COLUMN interacted_at TEXT;
+        ),
     ];
 }
 
@@ -518,7 +542,7 @@ impl TerminalThreadMetadataDb {
         self.select::<TerminalThreadMetadata>(
             "SELECT terminal_id, title, custom_title, created_at, \
             working_directory, folder_paths, folder_paths_order, main_worktree_paths, \
-            main_worktree_paths_order, remote_connection, delta_clones \
+            main_worktree_paths_order, remote_connection, delta_clones, interacted_at \
             FROM sidebar_terminal_threads \
             ORDER BY created_at DESC",
         )?()
@@ -529,6 +553,7 @@ impl TerminalThreadMetadataDb {
         let title = row.title.to_string();
         let custom_title = row.custom_title.as_ref().map(ToString::to_string);
         let created_at = row.created_at.to_rfc3339();
+        let interacted_at = row.interacted_at.map(|time| time.to_rfc3339());
         let working_directory = row
             .working_directory
             .as_ref()
@@ -555,8 +580,8 @@ impl TerminalThreadMetadataDb {
         let delta_clones = row.worktree_paths.serialized_delta_clones();
 
         self.write(move |conn| {
-            let sql = "INSERT INTO sidebar_terminal_threads(terminal_id, title, custom_title, created_at, working_directory, folder_paths, folder_paths_order, main_worktree_paths, main_worktree_paths_order, remote_connection, delta_clones) \
-                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+            let sql = "INSERT INTO sidebar_terminal_threads(terminal_id, title, custom_title, created_at, working_directory, folder_paths, folder_paths_order, main_worktree_paths, main_worktree_paths_order, remote_connection, delta_clones, interacted_at) \
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
                        ON CONFLICT(terminal_id) DO UPDATE SET \
                            title = excluded.title, \
                            custom_title = excluded.custom_title, \
@@ -567,7 +592,8 @@ impl TerminalThreadMetadataDb {
                            main_worktree_paths = excluded.main_worktree_paths, \
                            main_worktree_paths_order = excluded.main_worktree_paths_order, \
                            remote_connection = excluded.remote_connection, \
-                           delta_clones = excluded.delta_clones";
+                           delta_clones = excluded.delta_clones, \
+                           interacted_at = excluded.interacted_at";
             let mut stmt = Statement::prepare(conn, sql)?;
             let mut i = stmt.bind(&terminal_id, 1)?;
             i = stmt.bind(&title, i)?;
@@ -579,7 +605,8 @@ impl TerminalThreadMetadataDb {
             i = stmt.bind(&main_worktree_paths, i)?;
             i = stmt.bind(&main_worktree_paths_order, i)?;
             i = stmt.bind(&remote_connection, i)?;
-            stmt.bind(&delta_clones, i)?;
+            i = stmt.bind(&delta_clones, i)?;
+            stmt.bind(&interacted_at, i)?;
             stmt.exec()
         })
         .await
@@ -616,6 +643,13 @@ impl Column for TerminalThreadMetadata {
         let (remote_connection_json, next): (Option<String>, i32) =
             Column::column(statement, next)?;
         let (delta_clones, next): (Option<String>, i32) = Column::column(statement, next)?;
+        let (interacted_at, next): (Option<String>, i32) = Column::column(statement, next)?;
+
+        let interacted_at = interacted_at
+            .as_deref()
+            .map(DateTime::parse_from_rfc3339)
+            .transpose()?
+            .map(|time| time.with_timezone(&Utc));
 
         let remote_connection = remote_connection_json
             .as_deref()
@@ -639,6 +673,7 @@ impl Column for TerminalThreadMetadata {
                     .filter(|title| !title.trim().is_empty())
                     .map(SharedString::from),
                 created_at: DateTime::parse_from_rfc3339(&created_at)?.with_timezone(&Utc),
+                interacted_at,
                 worktree_paths,
                 remote_connection,
                 working_directory: working_directory.map(PathBuf::from),
@@ -672,6 +707,7 @@ mod tests {
             title: SharedString::from(title.to_string()),
             custom_title: None,
             created_at: now,
+            interacted_at: None,
             worktree_paths,
             remote_connection: None,
             working_directory: None,

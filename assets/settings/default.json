@@ -1208,6 +1208,8 @@
       "default_width": 300,
       // Automatically open the Threads Sidebar when opening a folder in an existing window.
       "auto_open": true,
+      // Show each git worktree as its own group instead of grouping a repository's worktrees together.
+      "group_by_worktree": false,
     },
     // Default fixed width when the agent panel is docked to the left or right and
     // `flexible` is false.

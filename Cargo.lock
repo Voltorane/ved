@@ -17176,6 +17176,7 @@ dependencies = [
  "git",
  "git_ui_core",
  "gpui",
+ "gpui_platform",
  "http_client",
  "itertools 0.14.0",
  "language",

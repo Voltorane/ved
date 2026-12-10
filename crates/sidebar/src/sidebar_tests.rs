@@ -1466,8 +1466,13 @@ fn visible_entries_as_strings(
                     ""
                 };
                 match entry {
-                    ListEntry::ProjectHeader { label, key, .. } => {
-                        let icon = if sidebar.is_group_collapsed(key, cx) {
+                    ListEntry::ProjectHeader {
+                        label,
+                        key,
+                        worktree,
+                        ..
+                    } => {
+                        let icon = if sidebar.is_header_collapsed(key, worktree.as_ref(), cx) {
                             ">"
                         } else {
                             "v"
@@ -1828,7 +1833,7 @@ async fn test_collapse_changes_entry_shape(cx: &mut TestAppContext) {
             .collect::<Vec<_>>()
     });
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.toggle_collapse(&project_group_key, window, cx);
+        sidebar.toggle_collapse(&project_group_key, None, window, cx);
     });
     cx.run_until_parked();
     let after = sidebar.read_with(cx, |sidebar, app| {
@@ -1857,7 +1862,7 @@ async fn test_serialization_round_trip(cx: &mut TestAppContext) {
     // Set a custom width and collapse the group.
     sidebar.update_in(cx, |sidebar, window, cx| {
         sidebar.set_width(Some(px(420.0)), cx);
-        sidebar.toggle_collapse(&project_group_key, window, cx);
+        sidebar.toggle_collapse(&project_group_key, None, window, cx);
     });
     cx.run_until_parked();
 
@@ -2128,6 +2133,7 @@ async fn test_restore_serialized_archive_view_does_not_panic(cx: &mut TestAppCon
         width: Some(400.0),
         width_set_by_user: true,
         active_view: SerializedSidebarView::History,
+        collapsed_worktrees: Vec::new(),
     })
     .expect("serialization should succeed");
 
@@ -2295,7 +2301,7 @@ async fn test_collapse_and_expand_group(cx: &mut TestAppContext) {
 
     // Collapse
     sidebar.update_in(cx, |s, window, cx| {
-        s.toggle_collapse(&project_group_key, window, cx);
+        s.toggle_collapse(&project_group_key, None, window, cx);
     });
     cx.run_until_parked();
 
@@ -2309,7 +2315,7 @@ async fn test_collapse_and_expand_group(cx: &mut TestAppContext) {
 
     // Expand
     sidebar.update_in(cx, |s, window, cx| {
-        s.toggle_collapse(&project_group_key, window, cx);
+        s.toggle_collapse(&project_group_key, None, window, cx);
     });
     cx.run_until_parked();
 
@@ -2345,7 +2351,7 @@ async fn test_collapse_state_survives_worktree_key_change(cx: &mut TestAppContex
     // Collapse the group.
     let old_key = project.read_with(cx, |project, cx| project.project_group_key(cx));
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.toggle_collapse(&old_key, window, cx);
+        sidebar.toggle_collapse(&old_key, None, window, cx);
     });
     cx.run_until_parked();
 
@@ -2384,6 +2390,7 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
 
     let header = |path: &str| ListEntry::ProjectHeader {
         key: ProjectGroupKey::new(None, PathList::new(&[std::path::PathBuf::from(path)])),
+        worktree: None,
         label: path.into(),
         highlight_positions: Vec::new(),
         has_running_threads: false,
@@ -2477,6 +2484,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
             // Expanded project header
             ListEntry::ProjectHeader {
                 key: ProjectGroupKey::new(None, expanded_path.clone()),
+                worktree: None,
                 label: "expanded-project".into(),
                 highlight_positions: Vec::new(),
                 has_running_threads: false,
@@ -2624,6 +2632,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
             // Collapsed project header
             ListEntry::ProjectHeader {
                 key: ProjectGroupKey::new(None, collapsed_path.clone()),
+                worktree: None,
                 label: "collapsed-project".into(),
                 highlight_positions: Vec::new(),
                 has_running_threads: false,
@@ -2757,6 +2766,153 @@ async fn test_keyboard_select_first_and_last(cx: &mut TestAppContext) {
     // SelectFirst jumps to the beginning
     cx.dispatch_action(SelectFirst);
     assert_eq!(sidebar.read_with(cx, |s, _| s.selection), Some(0));
+}
+
+#[gpui::test]
+async fn test_move_thread_up_and_down(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    save_n_test_threads(3, &project, cx).await;
+    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+    cx.run_until_parked();
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [my-project]", "  Thread 3", "  Thread 2", "  Thread 1"]
+    );
+
+    focus_sidebar(&sidebar, cx);
+    cx.dispatch_action(SelectLast);
+    cx.dispatch_action(MoveThreadUp);
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [my-project]",
+            "  Thread 3",
+            "  Thread 1  <== selected",
+            "  Thread 2",
+        ]
+    );
+
+    cx.dispatch_action(MoveThreadUp);
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [my-project]",
+            "  Thread 1  <== selected",
+            "  Thread 3",
+            "  Thread 2",
+        ]
+    );
+
+    // The project header is a boundary.
+    cx.dispatch_action(MoveThreadUp);
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [my-project]",
+            "  Thread 1  <== selected",
+            "  Thread 3",
+            "  Thread 2",
+        ]
+    );
+
+    cx.dispatch_action(MoveThreadDown);
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [my-project]",
+            "  Thread 3",
+            "  Thread 1  <== selected",
+            "  Thread 2",
+        ]
+    );
+
+    // Sending a message still moves a thread to the top.
+    let thread_2_id = cx.update(|_window, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&acp::SessionId::new(Arc::from("thread-1")))
+            .map(|metadata| metadata.thread_id)
+            .expect("Thread 2 should be saved")
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.record_thread_interacted(&thread_2_id, cx);
+    });
+    cx.run_until_parked();
+    let entries = visible_entries_as_strings(&sidebar, cx);
+    assert_eq!(entries[1], "  Thread 2");
+}
+
+#[gpui::test]
+async fn test_terminal_rows_sort_by_last_input_and_move(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    let project_paths = PathList::new(&[PathBuf::from("/my-project")]);
+    let time = |second| chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, second).unwrap();
+    save_terminal_metadata_with_main_paths(
+        "Terminal A",
+        project_paths.clone(),
+        project_paths.clone(),
+        time(0),
+        cx,
+    );
+    save_terminal_metadata_with_main_paths(
+        "Terminal B",
+        project_paths.clone(),
+        project_paths,
+        time(1),
+        cx,
+    );
+    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+    cx.run_until_parked();
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [my-project]", "  Terminal B", "  Terminal A"]
+    );
+
+    let terminal_a_id = cx.update(|_window, cx| {
+        TerminalThreadMetadataStore::global(cx)
+            .read(cx)
+            .entries()
+            .find(|metadata| metadata.title.as_ref() == "Terminal A")
+            .map(|metadata| metadata.terminal_id)
+            .expect("Terminal A should be saved")
+    });
+    cx.update(|_window, cx| {
+        TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.update_interacted_at(terminal_a_id, time(2), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [my-project]", "  Terminal A", "  Terminal B"]
+    );
+
+    focus_sidebar(&sidebar, cx);
+    cx.dispatch_action(SelectLast);
+    cx.dispatch_action(MoveThreadUp);
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [my-project]",
+            "  Terminal B  <== selected",
+            "  Terminal A",
+        ]
+    );
 }
 
 #[gpui::test]
@@ -3537,7 +3693,7 @@ async fn test_closing_last_agent_panel_terminal_restores_empty_header(cx: &mut T
         multi_workspace.workspace().read(cx).project_group_key(cx)
     });
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.toggle_collapse(&project_group_key, window, cx);
+        sidebar.toggle_collapse(&project_group_key, None, window, cx);
     });
     cx.run_until_parked();
 
@@ -3634,6 +3790,7 @@ async fn test_terminal_metadata_is_deduped_across_project_groups(cx: &mut TestAp
         title: "Dev Server".into(),
         custom_title: None,
         created_at: now,
+        interacted_at: None,
         worktree_paths: WorktreePaths::from_path_lists(
             PathList::new(&[PathBuf::from("/project-a")]),
             PathList::new(&[PathBuf::from("/project-b")]),
@@ -4864,6 +5021,7 @@ async fn test_thread_switcher_includes_terminal_metadata_for_open_project_group(
         title: "Feature Terminal".into(),
         custom_title: None,
         created_at,
+        interacted_at: None,
         worktree_paths: WorktreePaths::from_path_lists(
             PathList::new(&[PathBuf::from("/project")]),
             PathList::new(&[PathBuf::from("/project-feature")]),
@@ -4971,6 +5129,7 @@ async fn test_thread_switcher_preserves_closed_terminal_linked_worktree_workspac
         title: "Feature Terminal".into(),
         custom_title: None,
         created_at,
+        interacted_at: None,
         worktree_paths: WorktreePaths::from_path_lists(
             PathList::new(&[PathBuf::from("/project")]),
             worktree_folder_paths.clone(),
@@ -5247,6 +5406,7 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
         title: "Feature Terminal".into(),
         custom_title: None,
         created_at: chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        interacted_at: None,
         worktree_paths: WorktreePaths::from_path_lists(
             PathList::new(&[PathBuf::from("/project")]),
             worktree_folder_paths.clone(),
@@ -9054,6 +9214,307 @@ async fn test_two_worktree_workspaces_absorbed_when_main_added(cx: &mut TestAppC
             "  Thread B {wt-feature-b}",
             "  Thread A {wt-feature-a}",
         ]
+    );
+}
+
+fn set_group_by_worktree(enabled: bool, cx: &mut App) {
+    SettingsStore::update_global(cx, |store, cx| {
+        store
+            .set_user_settings(
+                &format!(
+                    r#"{{"agent": {{"threads_sidebar": {{"group_by_worktree": {enabled}}}}}}}"#
+                ),
+                cx,
+            )
+            .unwrap();
+    });
+}
+
+#[gpui::test]
+async fn test_group_by_worktree_shows_each_worktree_as_its_own_group(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/project",
+        serde_json::json!({
+            ".git": {},
+            "src": {},
+        }),
+    )
+    .await;
+    for (name, sha) in [("a", "aaa"), ("b", "bbb"), ("c", "ccc")] {
+        fs.add_linked_worktree_for_repo(
+            Path::new("/project/.git"),
+            false,
+            git::repository::Worktree {
+                path: std::path::PathBuf::from(format!("/wt-feature-{name}")),
+                ref_name: Some(format!("refs/heads/feature-{name}").into()),
+                sha: sha.into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+    }
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let main_project = project::Project::test(fs.clone(), ["/project".as_ref()], cx).await;
+    let project_a = project::Project::test(fs.clone(), ["/wt-feature-a".as_ref()], cx).await;
+    let project_b = project::Project::test(fs.clone(), ["/wt-feature-b".as_ref()], cx).await;
+    for project in [&main_project, &project_a, &project_b] {
+        project.update(cx, |p, cx| p.git_scans_complete(cx)).await;
+    }
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(project_a.clone(), window, cx);
+        mw.test_add_workspace(project_b.clone(), window, cx);
+    });
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    for (session, title, second, project) in [
+        ("thread-main", "Main Thread", 0, &main_project),
+        ("thread-a", "Thread A", 1, &project_a),
+        ("thread-b", "Thread B", 2, &project_b),
+    ] {
+        save_thread_metadata(
+            acp::SessionId::new(Arc::from(session)),
+            Some(title.into()),
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, second).unwrap(),
+            None,
+            None,
+            project,
+            cx,
+        );
+    }
+    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+    cx.run_until_parked();
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [project]",
+            "  Thread B {wt-feature-b}",
+            "  Thread A {wt-feature-a}",
+            "  Main Thread",
+        ]
+    );
+
+    cx.update(|_window, cx| set_group_by_worktree(true, cx));
+    cx.run_until_parked();
+
+    // Worktree C has no rows and no open workspace, but git reports it.
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [1 / main]",
+            "  Main Thread",
+            "v [1 / wt-feature-a / feature-a]",
+            "  Thread A",
+            "v [1 / wt-feature-b / feature-b]",
+            "  Thread B",
+            "v [1 / wt-feature-c / feature-c]",
+        ]
+    );
+
+    let group_key = main_project.read_with(cx, |project, cx| project.project_group_key(cx));
+    let worktree_a = PathList::new(&[PathBuf::from("/wt-feature-a")]);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.toggle_collapse(&group_key, Some(&worktree_a), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [1 / main]",
+            "  Main Thread",
+            "> [1 / wt-feature-a / feature-a]",
+            "v [1 / wt-feature-b / feature-b]",
+            "  Thread B",
+            "v [1 / wt-feature-c / feature-c]",
+        ]
+    );
+
+    let worktree_b = PathList::new(&[PathBuf::from("/wt-feature-b")]);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.create_entry_in_worktree(&group_key, &worktree_b, window, cx);
+    });
+    cx.run_until_parked();
+    let active_paths = multi_workspace.read_with(cx, |multi_workspace, cx| {
+        workspace_path_list(multi_workspace.workspace(), cx)
+    });
+    assert_eq!(active_paths, worktree_b);
+
+    cx.update(|_window, cx| set_group_by_worktree(false, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx)[0],
+        "v [project]",
+        "turning the setting off restores the single project header"
+    );
+    assert_eq!(
+        sidebar.read_with(cx, |sidebar, _cx| {
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .filter(|entry| matches!(entry, ListEntry::ProjectHeader { .. }))
+                .count()
+        }),
+        1
+    );
+}
+
+#[test]
+fn test_parse_pull_request_list() {
+    let parse = |json: &str| parse_pull_request_list(json.as_bytes()).unwrap();
+    let status = |json: &str| parse(json).and_then(|pull_request| pull_request.status);
+
+    assert_eq!(parse("[]"), None);
+    assert!(parse_pull_request_list(b"not json").is_err());
+    assert_eq!(
+        parse(r#"[{"number":8795,"url":"https://github.com/owner/repo/pull/8795"}]"#),
+        Some(PullRequestLink {
+            number: 8795,
+            url: "https://github.com/owner/repo/pull/8795".into(),
+            status: None,
+            merge_state_known: false,
+        })
+    );
+
+    let pull_request = |mergeable: &str, merge_state: &str, checks: &str| {
+        format!(
+            r#"[{{"number":1,"url":"u","mergeable":"{mergeable}","mergeStateStatus":"{merge_state}","statusCheckRollup":[{checks}]}}]"#
+        )
+    };
+    let queued_check = r#"{"__typename":"CheckRun","status":"QUEUED","conclusion":""}"#;
+    let finished_check = r#"{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"}"#;
+    let pending_status = r#"{"__typename":"StatusContext","state":"PENDING"}"#;
+
+    assert_eq!(
+        status(&pull_request("MERGEABLE", "CLEAN", finished_check)),
+        Some(PullRequestStatus::ReadyToMerge)
+    );
+    assert_eq!(
+        status(&pull_request("MERGEABLE", "BLOCKED", queued_check)),
+        Some(PullRequestStatus::ChecksRunning)
+    );
+    assert_eq!(
+        status(&pull_request("UNKNOWN", "UNKNOWN", pending_status)),
+        Some(PullRequestStatus::ChecksRunning)
+    );
+    assert_eq!(
+        status(&pull_request("MERGEABLE", "BEHIND", queued_check)),
+        Some(PullRequestStatus::NeedsRebase)
+    );
+    assert_eq!(
+        status(&pull_request("CONFLICTING", "DIRTY", finished_check)),
+        Some(PullRequestStatus::NeedsRebase)
+    );
+    assert_eq!(
+        status(&pull_request("MERGEABLE", "BLOCKED", finished_check)),
+        None
+    );
+
+    let merge_state_known =
+        |json: &str| parse(json).map(|pull_request| pull_request.merge_state_known);
+    assert_eq!(
+        merge_state_known(&pull_request("UNKNOWN", "UNKNOWN", finished_check)),
+        Some(false)
+    );
+    assert_eq!(
+        merge_state_known(&pull_request("CONFLICTING", "DIRTY", finished_check)),
+        Some(true)
+    );
+}
+
+#[gpui::test]
+async fn test_group_by_worktree_lists_worktrees_of_multi_root_project(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/project",
+        serde_json::json!({
+            ".git": {},
+            "src": {},
+        }),
+    )
+    .await;
+    fs.insert_tree("/notes", serde_json::json!({ "todo.md": "" }))
+        .await;
+    fs.add_linked_worktree_for_repo(
+        Path::new("/project/.git"),
+        false,
+        git::repository::Worktree {
+            path: std::path::PathBuf::from("/wt-feature-a"),
+            ref_name: Some("refs/heads/feature-a".into()),
+            sha: "aaa".into(),
+            is_main: false,
+            is_bare: false,
+        },
+    )
+    .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let project =
+        project::Project::test(fs.clone(), ["/project".as_ref(), "/notes".as_ref()], cx).await;
+    project.update(cx, |p, cx| p.git_scans_complete(cx)).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    save_thread_metadata(
+        acp::SessionId::new(Arc::from("thread-main")),
+        Some("Main Thread".into()),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    cx.update(|_window, cx| set_group_by_worktree(true, cx));
+    cx.run_until_parked();
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [1]",
+            "  Main Thread",
+            "v [1 / wt-feature-a / feature-a]",
+        ]
+    );
+
+    let group_key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+    let worktree_a = PathList::new(&[PathBuf::from("/notes"), PathBuf::from("/wt-feature-a")]);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.create_entry_in_worktree(&group_key, &worktree_a, window, cx);
+    });
+    cx.run_until_parked();
+    let active_paths = multi_workspace.read_with(cx, |multi_workspace, cx| {
+        workspace_path_list(multi_workspace.workspace(), cx)
+    });
+    assert_eq!(active_paths, worktree_a);
+    let project_headers = sidebar.read_with(cx, |sidebar, _cx| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    ListEntry::ProjectHeader { worktree: Some(paths), .. }
+                        if *paths == group_key.path_list().clone()
+                )
+            })
+            .count()
+    });
+    assert_eq!(
+        project_headers, 1,
+        "the worktree workspace stays in the multi-root project"
     );
 }
 
@@ -18647,6 +19108,7 @@ fn save_terminal_metadata_with_main_paths(
                     title: title.into(),
                     custom_title: None,
                     created_at,
+                    interacted_at: None,
                     worktree_paths: WorktreePaths::from_path_lists(
                         main_worktree_paths,
                         folder_paths,

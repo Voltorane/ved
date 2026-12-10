@@ -89,7 +89,7 @@ use search::{BufferSearchBar, buffer_search::Deploy as DeployBufferSearch};
 use terminal::Event as TerminalEvent;
 #[cfg(any(test, feature = "test-support"))]
 use terminal::terminal_settings::TerminalSettings;
-use terminal_view::TerminalView;
+use terminal_view::{SendKeystroke, TerminalView};
 use text::OffsetRangeExt;
 use theme_settings::ThemeSettings;
 use ui::{
@@ -2545,6 +2545,26 @@ impl AgentPanel {
         });
     }
 
+    fn record_terminal_submit(
+        &mut self,
+        action: &SendKeystroke,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if action.0 != "enter" {
+            return;
+        }
+        let Some(terminal_id) = self.active_terminal_id() else {
+            return;
+        };
+        let Some(store) = TerminalThreadMetadataStore::try_global(cx) else {
+            return;
+        };
+        store.update(cx, |store, cx| {
+            store.update_interacted_at(terminal_id, Utc::now(), cx);
+        });
+    }
+
     fn terminal_metadata(
         &self,
         terminal_id: TerminalId,
@@ -2557,6 +2577,8 @@ impl AgentPanel {
             title: terminal.terminal_title(cx),
             custom_title: terminal.custom_title(cx),
             created_at: terminal.created_at,
+            interacted_at: TerminalThreadMetadataStore::try_global(cx)
+                .and_then(|store| store.read(cx).entry(terminal_id)?.interacted_at),
             worktree_paths: project.worktree_paths(cx),
             remote_connection: project.remote_connection_options(cx).cloned(),
             working_directory: terminal.working_directory.clone(),
@@ -6743,6 +6765,7 @@ impl Render for AgentPanel {
                         .and_then(|terminal| terminal.search_bar.clone());
                     let terminal_content = v_flex()
                         .size_full()
+                        .capture_action(cx.listener(Self::record_terminal_submit))
                         .when_some(search_bar, |this, search_bar| {
                             this.when(!search_bar.read(cx).is_dismissed(), |this| {
                                 this.child(
@@ -7795,6 +7818,7 @@ mod tests {
             title: "Dev Server".into(),
             custom_title: None,
             created_at: Utc::now(),
+            interacted_at: None,
             worktree_paths: project.read_with(cx, |project, cx| project.worktree_paths(cx)),
             remote_connection: None,
             working_directory: None,
@@ -7933,6 +7957,7 @@ mod tests {
             title: "Restored Terminal".into(),
             custom_title: None,
             created_at: Utc::now(),
+            interacted_at: None,
             worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
                 "/project",
             )])),
@@ -8106,6 +8131,7 @@ mod tests {
             title: "Restored Terminal".into(),
             custom_title: None,
             created_at: Utc::now(),
+            interacted_at: None,
             worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
                 "/project",
             )])),
@@ -10542,6 +10568,7 @@ mod tests {
             title: "Persisted Shell Title".into(),
             custom_title: None,
             created_at: now,
+            interacted_at: None,
             worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
                 "/project",
             )])),
@@ -10593,6 +10620,7 @@ mod tests {
             title: "Persisted Shell Title".into(),
             custom_title: None,
             created_at: now,
+            interacted_at: None,
             worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
                 "/project",
             )])),
@@ -11023,6 +11051,49 @@ mod tests {
                 .expect("first terminal should remain in the panel");
             assert!(!first_terminal.has_notification);
         });
+    }
+
+    #[gpui::test]
+    async fn test_enter_in_terminal_records_interaction_time(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        cx.update(|_, cx| {
+            TerminalThreadMetadataStore::init_global(cx);
+        });
+        let terminal_id = panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.insert_test_terminal("Claude", true, window, cx)
+            })
+            .expect("test terminal should be inserted");
+        cx.run_until_parked();
+
+        let interacted_at = |cx: &mut VisualTestContext| {
+            cx.update(|_window, cx| {
+                TerminalThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(terminal_id)
+                    .and_then(|metadata| metadata.interacted_at)
+            })
+        };
+        assert_eq!(interacted_at(&mut cx), None);
+
+        cx.dispatch_action(SendKeystroke("up".into()));
+        cx.run_until_parked();
+        assert_eq!(interacted_at(&mut cx), None);
+
+        cx.dispatch_action(SendKeystroke("enter".into()));
+        cx.run_until_parked();
+        let first_interaction = interacted_at(&mut cx);
+        assert!(first_interaction.is_some());
+
+        panel.update(&mut cx, |panel, cx| {
+            panel.persist_terminal_metadata(terminal_id, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            interacted_at(&mut cx),
+            first_interaction,
+            "re-persisting the terminal must keep its interaction time"
+        );
     }
 
     #[gpui::test]

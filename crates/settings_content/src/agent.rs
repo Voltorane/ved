@@ -57,6 +57,11 @@ pub struct ThreadsSidebarSettingsContent {
     /// Default: 300
     #[schemars(range(min = 200, max = 800))]
     pub default_width: Option<crate::PixelSetting>,
+    /// Whether to show each git worktree as its own group in the threads
+    /// sidebar, instead of grouping all worktrees of a repository together.
+    ///
+    /// Default: false
+    pub group_by_worktree: Option<bool>,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]

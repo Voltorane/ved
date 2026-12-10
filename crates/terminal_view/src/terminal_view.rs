@@ -75,7 +75,7 @@ pub struct SendText(String);
 /// Sends a keystroke sequence to the terminal.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Action)]
 #[action(namespace = terminal)]
-pub struct SendKeystroke(String);
+pub struct SendKeystroke(pub String);
 
 actions!(
     terminal,
