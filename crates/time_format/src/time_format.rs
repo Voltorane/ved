@@ -42,6 +42,11 @@ pub fn format_local_timestamp(
     }
 }
 
+/// Returns true when both timestamps fall on the same calendar day.
+pub fn is_same_day(a: OffsetDateTime, b: OffsetDateTime) -> bool {
+    a.date() == b.date()
+}
+
 /// Formats the date component of a timestamp
 pub fn format_date(
     timestamp: OffsetDateTime,
