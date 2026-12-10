@@ -49670,6 +49670,51 @@ fn test_diff_review_drag_state(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn test_external_diff_review_drag_emits_event(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let editor = cx.add_window(|window, cx| {
+        let buffer = cx.new(|cx| Buffer::local("line 1\nline 2\nline 3\n", cx));
+        let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+        let mut editor = Editor::new(EditorMode::full(), multi_buffer, None, window, cx);
+        editor.set_external_diff_review(true, cx);
+        editor
+    });
+    let requested = Rc::new(RefCell::new(Vec::new()));
+    let editor_entity = editor.root(cx).unwrap();
+    let _subscription = cx.update(|cx| {
+        let requested = requested.clone();
+        cx.subscribe(&editor_entity, move |editor, event, cx| {
+            if let EditorEvent::DiffReviewRequested { range } = event {
+                let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
+                requested
+                    .borrow_mut()
+                    .push(range.start.to_point(&snapshot)..range.end.to_point(&snapshot));
+            }
+        })
+    });
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.start_diff_review_drag(DisplayRow(0), window, cx);
+            editor.update_diff_review_drag(DisplayRow(1), window, cx);
+            editor.end_diff_review_drag(window, cx);
+        })
+        .unwrap();
+
+    editor
+        .update(cx, |editor, _window, _cx| {
+            assert!(editor.diff_review_drag_state.is_none());
+            assert!(editor.diff_review_overlays.is_empty());
+        })
+        .unwrap();
+    assert_eq!(
+        *requested.borrow(),
+        vec![Point::new(0, 0)..Point::new(1, 6)]
+    );
+}
+
+#[gpui::test]
 fn test_diff_review_drag_cancel(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

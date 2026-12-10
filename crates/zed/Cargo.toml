@@ -176,6 +176,7 @@ picker.workspace = true
 profiling.workspace = true
 project.workspace = true
 project_panel.workspace = true
+pr_review.workspace = true
 project_symbols.workspace = true
 project_bookmarks.workspace = true
 proto.workspace = true

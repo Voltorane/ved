@@ -1030,6 +1030,10 @@ impl Editor {
         self.show_diff_review_button
     }
 
+    pub(super) fn has_external_diff_review(&self) -> bool {
+        self.external_diff_review
+    }
+
     pub(super) fn render_diff_review_button(
         &self,
         display_row: DisplayRow,
@@ -1054,7 +1058,11 @@ impl Editor {
                     .border_color(icon_color.opacity(0.5))
             })
             .child(Icon::new(IconName::Plus).size(IconSize::Small))
-            .tooltip(Tooltip::text("Add Review (drag to select multiple lines)"))
+            .tooltip(Tooltip::text(if self.external_diff_review {
+                "Add Comment (drag to select multiple lines)"
+            } else {
+                "Add Review (drag to select multiple lines)"
+            }))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |editor, _event: &gpui::MouseDownEvent, window, cx| {
@@ -1105,7 +1113,20 @@ impl Editor {
         if let Some(drag_state) = self.diff_review_drag_state.take() {
             let snapshot = self.snapshot(window, cx);
             let range = drag_state.row_range(&snapshot.display_snapshot);
-            self.show_diff_review_overlay(*range.start()..*range.end(), window, cx);
+            if self.external_diff_review {
+                let display_snapshot = &snapshot.display_snapshot;
+                let start = display_snapshot
+                    .display_point_to_point(range.start().as_display_point(), Bias::Left);
+                let end = display_snapshot
+                    .display_point_to_point(range.end().as_display_point(), Bias::Left);
+                let buffer_snapshot = snapshot.buffer_snapshot();
+                let end = Point::new(end.row, buffer_snapshot.line_len(MultiBufferRow(end.row)));
+                let range = buffer_snapshot.anchor_after(Point::new(start.row, 0))
+                    ..buffer_snapshot.anchor_before(end);
+                cx.emit(EditorEvent::DiffReviewRequested { range });
+            } else {
+                self.show_diff_review_overlay(*range.start()..*range.end(), window, cx);
+            }
         }
         cx.notify();
     }

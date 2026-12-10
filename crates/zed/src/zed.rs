@@ -6374,6 +6374,7 @@ mod tests {
                 "outline_panel",
                 "pane",
                 "picker",
+                "pr_review",
                 "project_bookmarks",
                 "project_panel",
                 "project_search",
@@ -6599,6 +6600,7 @@ mod tests {
             editor::init(cx);
             collab_ui::init(&app_state, cx);
             git_ui::init(cx);
+            pr_review::init(cx);
             project_panel::init(cx);
             outline_panel::init(cx);
             terminal_view::init(cx);

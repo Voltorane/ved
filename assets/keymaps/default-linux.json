@@ -1109,6 +1109,27 @@
     },
   },
   {
+    "context": "PrReviewComposer > Editor",
+    "bindings": {
+      "ctrl-enter": "pr_review::SubmitComment",
+      "ctrl-shift-enter": "pr_review::SubmitSingleComment",
+      "escape": "pr_review::CancelComment",
+    },
+  },
+  {
+    "context": "PullRequestView",
+    "bindings": {
+      "f7": "pr_review::NextThread",
+      "shift-f7": "pr_review::PreviousThread",
+    },
+  },
+  {
+    "context": "PullRequestView > Editor",
+    "bindings": {
+      "ctrl-alt-m": "pr_review::AddComment",
+    },
+  },
+  {
     "context": "GitPanel",
     "bindings": {
       "ctrl-g ctrl-g": "git::Fetch",

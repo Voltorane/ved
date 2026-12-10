@@ -216,6 +216,15 @@ impl Editor {
         cx.notify();
     }
 
+    /// Shows the diff review gutter button regardless of the diff review feature flag,
+    /// and reports picked lines via [`EditorEvent::DiffReviewRequested`] instead of
+    /// opening the agent review overlay.
+    pub fn set_external_diff_review(&mut self, external: bool, cx: &mut Context<Self>) {
+        self.external_diff_review = external;
+        self.show_diff_review_button = external;
+        cx.notify();
+    }
+
     fn set_show_scrollbars(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_scrollbars = ScrollbarAxes {
             horizontal: show,

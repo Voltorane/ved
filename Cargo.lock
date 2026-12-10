@@ -14212,6 +14212,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "pr_review"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "assets",
+ "buffer_diff",
+ "collections",
+ "editor",
+ "fs",
+ "futures 0.3.34",
+ "futures-lite 2.6.1",
+ "fuzzy",
+ "git",
+ "git_hosting_providers",
+ "gpui",
+ "gpui_platform",
+ "language",
+ "log",
+ "markdown",
+ "multi_buffer",
+ "picker",
+ "pr_review",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "smol",
+ "theme",
+ "theme_settings",
+ "time",
+ "time_format",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "precomputed-hash"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -23166,6 +23203,7 @@ dependencies = [
  "paths",
  "picker",
  "pkg-config",
+ "pr_review",
  "pretty_assertions",
  "profiling",
  "project",

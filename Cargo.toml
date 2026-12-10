@@ -159,6 +159,7 @@ members = [
     "crates/project",
     "crates/project_benchmarks",
     "crates/project_panel",
+    "crates/pr_review",
     "crates/project_symbols",
     "crates/project_bookmarks",
     "crates/prompt_store",
@@ -426,6 +427,7 @@ platform_title_bar = { path = "crates/platform_title_bar" }
 prettier = { path = "crates/prettier" }
 project = { path = "crates/project" }
 project_panel = { path = "crates/project_panel" }
+pr_review = { path = "crates/pr_review" }
 project_symbols = { path = "crates/project_symbols" }
 project_bookmarks = { path = "crates/project_bookmarks" }
 prompt_store = { path = "crates/prompt_store" }

@@ -1028,6 +1028,9 @@ pub struct Editor {
     show_bookmarks: Option<bool>,
     show_breakpoints: Option<bool>,
     show_diff_review_button: bool,
+    /// When set, the diff review gutter button emits [`EditorEvent::DiffReviewRequested`]
+    /// for another component to handle, instead of opening the agent review overlay.
+    external_diff_review: bool,
     show_wrap_guides: Option<bool>,
     show_indent_guides: Option<bool>,
     highlight_order: usize,
@@ -2415,6 +2418,7 @@ impl Editor {
             show_bookmarks: None,
             show_breakpoints: None,
             show_diff_review_button: false,
+            external_diff_review: false,
             show_wrap_guides: None,
             show_indent_guides,
             highlight_order: 0,
@@ -12710,6 +12714,12 @@ impl Deref for EditorSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditorEvent {
+    /// Emitted when the user picks lines with the diff review gutter button while
+    /// [`Editor::set_external_diff_review`] is enabled.
+    DiffReviewRequested {
+        /// The selected lines, from the start of the first to the end of the last.
+        range: Range<Anchor>,
+    },
     /// Emitted when the stored review comments change (added, removed, or updated).
     ReviewCommentsChanged {
         /// The new total count of review comments.

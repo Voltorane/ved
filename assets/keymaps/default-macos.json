@@ -1213,6 +1213,30 @@
     },
   },
   {
+    "context": "PrReviewComposer > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-enter": "pr_review::SubmitComment",
+      "cmd-shift-enter": "pr_review::SubmitSingleComment",
+      "escape": "pr_review::CancelComment",
+    },
+  },
+  {
+    "context": "PullRequestView",
+    "use_key_equivalents": true,
+    "bindings": {
+      "f7": "pr_review::NextThread",
+      "shift-f7": "pr_review::PreviousThread",
+    },
+  },
+  {
+    "context": "PullRequestView > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-alt-m": "pr_review::AddComment",
+    },
+  },
+  {
     // While a debug session is live, `Pause`/`Stop`/`RerunSession` take over their F-keys
     // (region navigation stays on `cmd-f6` / `shift-f6`), so they're inert when not debugging.
     // Step commands and `Continue` are scoped to `debugger_stopped` instead, since they only
