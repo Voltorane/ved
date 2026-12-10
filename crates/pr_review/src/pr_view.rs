@@ -1,5 +1,5 @@
 use std::{
-    any::Any,
+    any::{Any, TypeId},
     future::Future,
     path::PathBuf,
     sync::Arc,
@@ -10,8 +10,8 @@ use anyhow::{Context as _, Result, bail};
 use collections::{HashMap, HashSet};
 use editor::{DiffStyleControls, Editor, EditorEvent, MultiBuffer, SplittableEditor};
 use gpui::{
-    Anchor, AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    PromptLevel, ScrollHandle, SharedString, Subscription, Task, WeakEntity, Window,
+    Anchor, AnyElement, AnyEntity, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, PromptLevel, ScrollHandle, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use language::{Capability, LanguageRegistry};
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
@@ -1562,6 +1562,27 @@ impl Item for PullRequestView {
 
     fn telemetry_event_text(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Exposes the diff editor the user works in, so editor actions of the workspace, like
+    /// adding the selection to an agent thread, apply to it. The conversation tab shows none.
+    fn act_as_type<'a>(
+        &'a self,
+        type_id: TypeId,
+        self_handle: &'a Entity<Self>,
+        cx: &'a App,
+    ) -> Option<AnyEntity> {
+        if type_id == TypeId::of::<Self>() {
+            Some(self_handle.clone().into())
+        } else if self.tab != Tab::Files {
+            None
+        } else if type_id == TypeId::of::<Editor>() {
+            Some(self.splittable.read(cx).focused_editor().clone().into())
+        } else if type_id == TypeId::of::<SplittableEditor>() {
+            Some(self.splittable.clone().into())
+        } else {
+            None
+        }
     }
 
     fn set_nav_history(

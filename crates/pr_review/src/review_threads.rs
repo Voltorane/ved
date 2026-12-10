@@ -677,6 +677,10 @@ fn configure_comment_editor(
                 },
             )
             .separator()
+            .action(
+                "Add to Agent Thread",
+                Box::new(zed_actions::agent::AddSelectionToThread),
+            )
             .action("Copy", Box::new(editor::actions::Copy))
         }))
     });
@@ -2633,6 +2637,45 @@ mod tests {
         });
         jump_away_and_back(&workspace, &view, &lib_rs, cx).await;
         view.read_with(cx, |view, _| assert!(view.tab == Tab::Conversation));
+    }
+
+    /// The editor that workspace actions, like adding the selection to an agent thread, find
+    /// through the active item, and whether it has focus, which those actions also check.
+    fn active_editor(
+        view: &Entity<PullRequestView>,
+        cx: &mut VisualTestContext,
+    ) -> Option<(Entity<Editor>, bool)> {
+        let workspace = view.read_with(cx, |view, _| view.workspace.upgrade().unwrap());
+        cx.update(|window, cx| {
+            let editor = workspace.read(cx).active_item(cx)?.act_as::<Editor>(cx)?;
+            let focused = editor.focus_handle(cx).is_focused(window);
+            Some((editor, focused))
+        })
+    }
+
+    #[gpui::test]
+    async fn test_workspace_finds_the_focused_diff_editor(cx: &mut TestAppContext) {
+        let (view, cx) = open_split_fixture(cx).await;
+        assert!(
+            active_editor(&view, cx).is_none(),
+            "the conversation tab has no editor"
+        );
+
+        view.update_in(cx, |view, window, cx| view.set_tab(Tab::Files, window, cx));
+        cx.run_until_parked();
+        let (editor, focused) = active_editor(&view, cx).unwrap();
+        assert_eq!(
+            editor.entity_id(),
+            view.read_with(cx, |view, _| view.diff_editor.entity_id())
+        );
+        assert!(focused);
+
+        let lhs = view.read_with(cx, |view, _| view.lhs.as_ref().unwrap().editor.clone());
+        cx.update(|window, cx| window.focus(&lhs.focus_handle(cx), cx));
+        cx.run_until_parked();
+        let (editor, focused) = active_editor(&view, cx).unwrap();
+        assert_eq!(editor.entity_id(), lhs.entity_id());
+        assert!(focused);
     }
 
     /// Opens `path` in the workspace, as a jump to a definition would, then goes back.
