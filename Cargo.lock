@@ -14226,6 +14226,7 @@ dependencies = [
  "fuzzy",
  "git",
  "git_hosting_providers",
+ "git_ui_core",
  "gpui",
  "gpui_platform",
  "language",

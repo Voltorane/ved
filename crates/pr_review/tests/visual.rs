@@ -661,10 +661,23 @@ mod macos {
         if worktrees.exists() {
             std::fs::remove_dir_all(&worktrees).expect("remove old worktrees");
         }
-        println!("using clone {}", clone.display());
+        // A second, non-git folder, like a notes folder opened next to the repository: the
+        // worktree's workspace must keep it to stay in the same project group.
+        let notes = clone
+            .parent()
+            .expect("clone parent")
+            .join("pr-review-e2e-notes");
+        std::fs::create_dir_all(&notes).expect("notes dir");
+        std::fs::write(notes.join("notes.md"), "notes\n").expect("notes file");
+        println!("using clone {} and {}", clone.display(), notes.display());
 
         let (mut cx, app_state) = new_app_with_fs(true);
-        let project = open_project(&mut cx, &app_state, app_state.fs.clone(), &clone);
+        let project = open_project_paths(
+            &mut cx,
+            &app_state,
+            app_state.fs.clone(),
+            &[clone.as_path(), notes.as_path()],
+        );
         let (window, workspace) = open_window(&mut cx, &app_state, project.clone());
         let any_window: AnyWindowHandle = window.into();
         let long = Duration::from_secs(300);
@@ -694,25 +707,41 @@ mod macos {
                 })
             },
         );
-        let (worktree, differing) = cx.read(|cx| {
+        let (roots, same_group, differing) = cx.read(|cx| {
             let active = window.read(cx).expect("window").workspace().clone();
-            let root = active
+            let roots = active
                 .read(cx)
                 .project()
                 .read(cx)
                 .visible_worktrees(cx)
                 .map(|tree| tree.read(cx).abs_path().to_path_buf())
-                .next()
-                .expect("worktree root");
+                .collect::<Vec<_>>();
+            let same_group =
+                active.read(cx).project_group_key(cx) == workspace.read(cx).project_group_key(cx);
             let view = active
                 .read(cx)
                 .active_item_as::<PullRequestView>(cx)
                 .expect("view");
             (
-                root,
+                roots,
+                same_group,
                 test_support::files_differing_from_working_tree(view.read(cx)),
             )
         });
+        println!("worktree workspace roots: {roots:?}");
+        assert!(
+            roots.contains(&notes),
+            "the worktree's workspace should keep the non-git folder"
+        );
+        assert!(
+            same_group,
+            "the worktree should join the source's project group"
+        );
+        let worktree = roots
+            .iter()
+            .find(|root| root.starts_with(&worktrees))
+            .expect("worktree root")
+            .clone();
         let branch = git(&worktree, &["branch", "--show-current"]);
         println!(
             "worktree: {}, branch: {branch:?}, files differing from working tree: {differing:?}",

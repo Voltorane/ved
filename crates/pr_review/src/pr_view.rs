@@ -3,7 +3,6 @@ use std::{
     future::Future,
     path::PathBuf,
     sync::Arc,
-    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -25,9 +24,10 @@ use ui::{
 };
 use util::paths::PathExt as _;
 use workspace::{
-    AppState, ItemNavHistory, MultiWorkspace, OpenMode, OpenOptions, Workspace,
+    AppState, ItemNavHistory, Workspace,
     item::{Item, ItemEvent},
     notifications::NotificationId,
+    searchable::SearchableItemHandle,
 };
 
 use crate::{
@@ -49,12 +49,10 @@ struct PullRequestWorktree {
     pull_request: Arc<PullRequest>,
     path: PathBuf,
     app_state: Arc<AppState>,
-    requesting_window: Option<gpui::WindowHandle<MultiWorkspace>>,
+    source_workspace: WeakEntity<Workspace>,
 }
 
 impl PullRequestWorktree {
-    const REPOSITORY_TIMEOUT: Duration = Duration::from_secs(60);
-
     async fn open(self, cx: &mut gpui::AsyncWindowContext) -> Result<()> {
         let pull_request = &self.pull_request;
         let number = pull_request.number;
@@ -89,37 +87,24 @@ impl PullRequestWorktree {
             .await
             .err();
 
-        let open = cx.update(|_, cx| {
-            workspace::open_paths(
-                std::slice::from_ref(&self.path),
-                self.app_state.clone(),
-                OpenOptions {
-                    requesting_window: self.requesting_window,
-                    open_mode: OpenMode::Activate,
-                    ..OpenOptions::default()
-                },
-                cx,
-            )
-        })?;
-        let opened = open.await?;
-        let workspace = opened.workspace;
-        let started = Instant::now();
-        let local = loop {
-            let local =
-                cx.update(|_, cx| crate::active_local_repository(workspace.read(cx), cx).ok())?;
-            if let Some(local) = local {
-                break local;
-            }
-            if started.elapsed() > Self::REPOSITORY_TIMEOUT {
-                bail!(
-                    "{} was opened, but Zed didn't find its git repository",
-                    self.path.display()
-                );
-            }
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
-        };
+        // Switching like the sidebar does keeps the workspace's other folders, so the worktree
+        // joins the same project group, and carries over the trust of its folders.
+        let switch = self
+            .source_workspace
+            .update_in(cx, |workspace, window, cx| {
+                git_ui_core::worktree_service::switch_worktree_workspace(
+                    workspace,
+                    &zed_actions::SwitchWorktree {
+                        path: self.path.clone(),
+                        display_name: format!("pr-{number}"),
+                    },
+                    window,
+                    None,
+                    cx,
+                )
+            })?;
+        let workspace = switch.await?;
+        let local = self.worktree_repository(&workspace, cx).await?;
 
         let path = self.path.compact();
         let message = match &branch_error {
@@ -130,17 +115,50 @@ impl PullRequestWorktree {
             ),
         };
         let repo = self.repo.clone();
-        opened.window.update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                crate::open_pull_request(workspace, local, repo, number, window, cx);
-                workspace.show_toast(
-                    workspace::Toast::new(NotificationId::unique::<PullRequestWorktree>(), message)
-                        .autohide(),
-                    cx,
-                );
-            });
+        workspace.update_in(cx, |workspace, window, cx| {
+            crate::open_pull_request(workspace, local, repo, number, window, cx);
+            workspace.show_toast(
+                workspace::Toast::new(NotificationId::unique::<PullRequestWorktree>(), message)
+                    .autohide(),
+                cx,
+            );
         })?;
         Ok(())
+    }
+
+    async fn worktree_repository(
+        &self,
+        workspace: &Entity<Workspace>,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> Result<LocalRepository> {
+        let target = self.app_state.fs.canonicalize(&self.path).await?;
+        let repositories = cx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .repositories(cx)
+                .values()
+                .map(|repository| {
+                    let work_dir = repository.read(cx).work_directory_abs_path.clone();
+                    (repository.clone(), work_dir)
+                })
+                .collect::<Vec<_>>()
+        })?;
+        for (repository, work_dir) in repositories {
+            let matches = *work_dir == *self.path
+                || self.app_state.fs.canonicalize(&work_dir).await.ok() == Some(target.clone());
+            if matches {
+                return Ok(LocalRepository {
+                    repository,
+                    work_dir,
+                });
+            }
+        }
+        bail!(
+            "{} was opened, but Zed didn't find its git repository",
+            self.path.display()
+        )
     }
 }
 
@@ -535,7 +553,7 @@ impl PullRequestView {
             pull_request,
             path: worktree_path,
             app_state: workspace.read(cx).app_state().clone(),
-            requesting_window: window.window_handle().downcast::<MultiWorkspace>(),
+            source_workspace: self.workspace.clone(),
         };
         self.busy = Some("Creating worktree…".into());
         cx.notify();
@@ -1583,6 +1601,12 @@ impl Item for PullRequestView {
         } else {
             None
         }
+    }
+
+    /// The pane picks this up when the view becomes active, not on tab switches, so the diff is
+    /// searchable from either tab; find is only bound inside its editors anyway.
+    fn as_searchable(&self, _: &Entity<Self>, _: &App) -> Option<Box<dyn SearchableItemHandle>> {
+        Some(Box::new(self.splittable.clone()))
     }
 
     fn set_nav_history(

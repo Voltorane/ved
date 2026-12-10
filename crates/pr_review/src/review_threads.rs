@@ -2678,6 +2678,37 @@ mod tests {
         assert!(focused);
     }
 
+    #[gpui::test]
+    async fn test_find_searches_the_diff(cx: &mut TestAppContext) {
+        let (view, cx) = open_fixture(cx).await;
+        view.update_in(cx, |view, window, cx| view.set_tab(Tab::Files, window, cx));
+        cx.run_until_parked();
+        let workspace = view.read_with(cx, |view, _| view.workspace.upgrade().unwrap());
+        let searchable = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_item(cx)?.to_searchable_item_handle(cx)
+            })
+            .expect("the pull request should be searchable");
+        let query = Arc::new(
+            project::search::SearchQuery::text(
+                "three",
+                false,
+                false,
+                false,
+                Default::default(),
+                Default::default(),
+                false,
+                None,
+            )
+            .unwrap(),
+        );
+        let matches = cx
+            .update(|window, cx| searchable.find_matches(query, window, cx))
+            .await;
+        // `three` is an unchanged line of src/lib.rs, shown once in the unified diff.
+        assert_eq!(matches.len(), 1);
+    }
+
     /// Opens `path` in the workspace, as a jump to a definition would, then goes back.
     async fn jump_away_and_back(
         workspace: &Entity<Workspace>,
