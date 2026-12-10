@@ -42,7 +42,7 @@ use crate::completion_provider::{AgentContextSelection, AgentContextSource};
 use crate::system_notifications::NotificationTag;
 use crate::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, compose_terminal_thread_title,
-    normalize_terminal_custom_title, terminal_title_without_prefix,
+    normalize_terminal_custom_title, terminal_title_prefix, terminal_title_without_prefix,
 };
 use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore, ThreadMetadataStoreEvent};
 use crate::{
@@ -51,9 +51,9 @@ use crate::{
 };
 use crate::{
     AgentDiffPane, ConversationView, CopyThreadToClipboard, Follow, LoadThreadFromClipboard,
-    NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff, RenameSelectedThread,
-    ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell, ShowAllSidebarThreadMetadata,
-    ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
+    MarkThreadUnread, NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff,
+    RenameSelectedThread, ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell,
+    ShowAllSidebarThreadMetadata, ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
     conversation_view::{
         AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
     },
@@ -215,6 +215,16 @@ fn terminal_program_to_report(
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct TerminalId(uuid::Uuid);
+
+/// Claude Code titles its terminal `✳ …` while idle and puts a spinner glyph
+/// in front while it works, so a spinner turning into `✳` means it finished.
+fn terminal_agent_finished(previous_title: &str, current_title: &str) -> bool {
+    const IDLE_PREFIX: &str = "✳";
+    let previous_prefix = terminal_title_prefix(previous_title).map(str::trim);
+    let current_prefix = terminal_title_prefix(current_title).map(str::trim);
+    current_prefix == Some(IDLE_PREFIX)
+        && previous_prefix.is_some_and(|prefix| prefix != IDLE_PREFIX)
+}
 
 /// Where Claude Code keeps its conversations, one folder per project.
 fn claude_projects_dir() -> PathBuf {
@@ -2429,8 +2439,21 @@ impl AgentPanel {
                 TerminalEvent::TitleChanged
                 | TerminalEvent::Wakeup
                 | TerminalEvent::BreadcrumbsChanged => {
+                    let previous_title = this
+                        .terminals
+                        .get(&terminal_id)
+                        .map(|terminal| terminal.last_known_terminal_title.clone());
                     this.refresh_terminal_metadata(terminal_id, cx);
                     this.report_terminal_program(terminal_id, source, cx);
+                    if let Some(previous_title) = previous_title
+                        && let Some(terminal) = this.terminals.get(&terminal_id)
+                        && terminal_agent_finished(
+                            &previous_title,
+                            &terminal.last_known_terminal_title,
+                        )
+                    {
+                        this.mark_terminal_notification(terminal_id, window, cx);
+                    }
                 }
                 TerminalEvent::Bell => this.mark_terminal_notification(terminal_id, window, cx),
                 TerminalEvent::CloseTerminal => {
@@ -2490,6 +2513,7 @@ impl AgentPanel {
         };
         let had_notification = terminal.has_notification;
         terminal.has_notification = false;
+        Self::set_terminal_unread(terminal_id, false, cx);
         if had_notification {
             self.dismiss_terminal_notifications(terminal_id, cx);
         }
@@ -2617,6 +2641,23 @@ impl AgentPanel {
         });
     }
 
+    fn set_terminal_unread(terminal_id: TerminalId, unread: bool, cx: &mut App) {
+        if let Some(store) = TerminalThreadMetadataStore::try_global(cx) {
+            store.update(cx, |store, cx| store.set_unread(terminal_id, unread, cx));
+        }
+    }
+
+    fn mark_active_terminal_unread(
+        &mut self,
+        _: &MarkThreadUnread,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(terminal_id) = self.active_terminal_id() {
+            Self::set_terminal_unread(terminal_id, true, cx);
+        }
+    }
+
     fn record_terminal_submit(
         &mut self,
         action: &SendKeystroke,
@@ -2651,6 +2692,9 @@ impl AgentPanel {
             created_at: terminal.created_at,
             interacted_at: TerminalThreadMetadataStore::try_global(cx)
                 .and_then(|store| store.read(cx).entry(terminal_id)?.interacted_at),
+            unread: TerminalThreadMetadataStore::try_global(cx)
+                .and_then(|store| Some(store.read(cx).entry(terminal_id)?.unread))
+                .unwrap_or(false),
             worktree_paths: project.worktree_paths(cx),
             remote_connection: project.remote_connection_options(cx).cloned(),
             working_directory: terminal.working_directory.clone(),
@@ -2881,6 +2925,7 @@ impl AgentPanel {
             }
         };
         if newly_notified {
+            Self::set_terminal_unread(terminal_id, true, cx);
             cx.emit(AgentPanelEvent::EntryChanged);
             cx.notify();
             #[cfg(feature = "audio")]
@@ -3109,6 +3154,7 @@ impl AgentPanel {
             && terminal.has_notification
         {
             terminal.has_notification = false;
+            Self::set_terminal_unread(terminal_id, false, cx);
             cx.emit(AgentPanelEvent::EntryChanged);
             cx.notify();
         }
@@ -4549,6 +4595,7 @@ impl AgentPanel {
                                 if let Some(terminal) = this.terminals.get_mut(&terminal_id) {
                                     terminal.has_notification = false;
                                 }
+                                Self::set_terminal_unread(terminal_id, false, cx);
                                 cx.emit(AgentPanelEvent::ActiveViewFocused);
                                 cx.notify();
                             }),
@@ -6838,6 +6885,7 @@ impl Render for AgentPanel {
                     let terminal_content = v_flex()
                         .size_full()
                         .capture_action(cx.listener(Self::record_terminal_submit))
+                        .on_action(cx.listener(Self::mark_active_terminal_unread))
                         .when_some(search_bar, |this, search_bar| {
                             this.when(!search_bar.read(cx).is_dismissed(), |this| {
                                 this.child(
@@ -7891,6 +7939,7 @@ mod tests {
             custom_title: None,
             created_at: Utc::now(),
             interacted_at: None,
+            unread: false,
             worktree_paths: project.read_with(cx, |project, cx| project.worktree_paths(cx)),
             remote_connection: None,
             working_directory: None,
@@ -8016,6 +8065,17 @@ mod tests {
     }
 
     #[test]
+    fn test_terminal_agent_finished() {
+        assert!(terminal_agent_finished("◐ Fix the bug", "✳ Fix the bug"));
+        assert!(terminal_agent_finished("⠂ Claude Code", "✳ Done"));
+        assert!(!terminal_agent_finished("Claude Code", "✳ Claude Code"));
+        assert!(!terminal_agent_finished("✳ Claude Code", "✳ Done"));
+        assert!(!terminal_agent_finished("✳ Done", "◐ Working"));
+        assert!(!terminal_agent_finished("", "✳ Claude Code"));
+        assert!(!terminal_agent_finished("◐ Working", "zsh"));
+    }
+
+    #[test]
     fn test_claude_session_init_command() {
         let session_id = "6f9619ff-8b86-d011-b42d-00c04fc964ff";
         assert_eq!(
@@ -8085,6 +8145,7 @@ mod tests {
             custom_title: None,
             created_at: Utc::now(),
             interacted_at: None,
+            unread: false,
             worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
                 "/project",
             )])),
@@ -8259,6 +8320,7 @@ mod tests {
             custom_title: None,
             created_at: Utc::now(),
             interacted_at: None,
+            unread: false,
             worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
                 "/project",
             )])),
@@ -10696,6 +10758,7 @@ mod tests {
             custom_title: None,
             created_at: now,
             interacted_at: None,
+            unread: false,
             worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
                 "/project",
             )])),
@@ -10748,6 +10811,7 @@ mod tests {
             custom_title: None,
             created_at: now,
             interacted_at: None,
+            unread: false,
             worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
                 "/project",
             )])),
@@ -11130,6 +11194,71 @@ mod tests {
                 .expect("terminal title editor should be active while editing");
             assert_eq!(title_editor.read(cx).text(cx), "Fix bug");
         });
+    }
+
+    #[gpui::test]
+    async fn test_finished_terminal_stays_unread_until_opened(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        cx.update(|_, cx| {
+            TerminalThreadMetadataStore::init_global(cx);
+        });
+        let background_terminal_id = panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.insert_test_terminal("Claude Code", true, window, cx)
+            })
+            .expect("background terminal should be inserted");
+        panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.insert_test_terminal("Server", true, window, cx)
+            })
+            .expect("active terminal should be inserted");
+        cx.run_until_parked();
+
+        let set_title = |title: &str, cx: &mut VisualTestContext| {
+            let title = title.to_string();
+            panel.update(cx, |panel, cx| {
+                let terminal = panel
+                    .terminals
+                    .get(&background_terminal_id)
+                    .map(|terminal| terminal.view.read(cx).terminal().clone())
+                    .expect("background terminal should exist");
+                terminal.update(cx, |terminal, cx| {
+                    terminal.breadcrumb_text = title;
+                    cx.emit(TerminalEvent::TitleChanged);
+                });
+            });
+            cx.run_until_parked();
+        };
+        let unread = |cx: &mut VisualTestContext| {
+            cx.update(|_window, cx| {
+                TerminalThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(background_terminal_id)
+                    .is_some_and(|metadata| metadata.unread)
+            })
+        };
+
+        set_title("✳ Claude Code", &mut cx);
+        set_title("◐ Fix the bug", &mut cx);
+        assert!(!unread(&mut cx), "starting work is not a finish");
+        set_title("✳ Fix the bug", &mut cx);
+        assert!(
+            unread(&mut cx),
+            "finishing in the background leaves it unread"
+        );
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.activate_terminal(background_terminal_id, true, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!unread(&mut cx), "opening the terminal reads it");
+
+        cx.dispatch_action(MarkThreadUnread);
+        cx.run_until_parked();
+        assert!(
+            unread(&mut cx),
+            "marking the open terminal unread keeps it flagged"
+        );
     }
 
     #[gpui::test]

@@ -295,6 +295,9 @@ actions!(
         ExpandMessageEditor,
         /// Archives the currently selected thread.
         ArchiveSelectedThread,
+        /// Marks the current or selected terminal unread, so the sidebar keeps
+        /// flagging it until you open it again.
+        MarkThreadUnread,
         /// Removes the currently selected thread.
         RemoveSelectedThread,
         /// Renames the currently selected thread.

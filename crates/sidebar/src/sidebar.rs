@@ -18,8 +18,8 @@ use agent_ui::threads_archive_view::{
 };
 use agent_ui::{
     AcpThreadImportOnboarding, Agent, AgentPanel, AgentPanelEvent, AgentThreadSource,
-    ArchiveSelectedThread, CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE, NewTerminalThread,
-    NewThread, RenameSelectedThread, TerminalId, ThreadId, ThreadImportModal,
+    ArchiveSelectedThread, CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE, MarkThreadUnread,
+    NewTerminalThread, NewThread, RenameSelectedThread, TerminalId, ThreadId, ThreadImportModal,
     ThreadTitleRegenerationResult, channels_with_threads, import_threads_from_other_channels,
 };
 use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
@@ -753,6 +753,12 @@ fn parse_pull_request_list(json: &[u8]) -> anyhow::Result<Option<PullRequestLink
         status,
         merge_state_known,
     }))
+}
+
+fn mark_terminal_unread(terminal_id: TerminalId, cx: &mut App) {
+    if let Some(store) = TerminalThreadMetadataStore::try_global(cx) {
+        store.update(cx, |store, cx| store.set_unread(terminal_id, true, cx));
+    }
 }
 
 fn workspace_has_terminal_metadata_except(
@@ -1994,8 +2000,8 @@ impl Sidebar {
                 |metadata: TerminalThreadMetadata, workspace: ThreadEntryWorkspace| {
                     let worktrees =
                         worktree_info_from_thread_paths(&metadata.worktree_paths, &branch_by_path);
-                    let has_notification =
-                        live_notified_terminal_ids.contains(&metadata.terminal_id);
+                    let has_notification = metadata.unread
+                        || live_notified_terminal_ids.contains(&metadata.terminal_id);
                     TerminalEntry {
                         metadata,
                         workspace,
@@ -6990,6 +6996,24 @@ impl Sidebar {
         self.move_selected_row(RowMoveDirection::Down, cx);
     }
 
+    fn mark_selected_terminal_unread(
+        &mut self,
+        _: &MarkThreadUnread,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected_terminal = self
+            .selection
+            .and_then(|ix| self.contents.entries.get(ix))
+            .and_then(|entry| match entry {
+                ListEntry::Terminal(terminal) => Some(terminal.metadata.terminal_id),
+                _ => None,
+            });
+        if let Some(terminal_id) = selected_terminal {
+            mark_terminal_unread(terminal_id, cx);
+        }
+    }
+
     fn push_entries_by_display_time(
         entries: &mut Vec<ListEntry>,
         terminals: Vec<TerminalEntry>,
@@ -7920,6 +7944,9 @@ impl Sidebar {
                                 })
                                 .ok();
                         }
+                    });
+                    let menu = menu.entry("Mark as Unread", Some(Box::new(MarkThreadUnread)), {
+                        move |_window, cx| mark_terminal_unread(terminal_id, cx)
                     });
                     Self::add_move_menu_entries(
                         menu,
@@ -9306,6 +9333,7 @@ impl Render for Sidebar {
             .on_action(cx.listener(Self::rename_selected_thread))
             .on_action(cx.listener(Self::move_selected_thread_up))
             .on_action(cx.listener(Self::move_selected_thread_down))
+            .on_action(cx.listener(Self::mark_selected_terminal_unread))
             .on_action(cx.listener(Self::new_thread_in_group))
             .on_action(cx.listener(Self::new_terminal_thread))
             .on_action(cx.listener(Self::toggle_archive))

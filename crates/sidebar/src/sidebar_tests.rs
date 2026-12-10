@@ -2916,6 +2916,76 @@ async fn test_terminal_rows_sort_by_last_input_and_move(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn test_unread_terminal_rows_are_flagged_and_can_be_marked(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    let project_paths = PathList::new(&[PathBuf::from("/my-project")]);
+    let time = |second| chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, second).unwrap();
+    save_terminal_metadata_with_main_paths(
+        "Terminal A",
+        project_paths.clone(),
+        project_paths.clone(),
+        time(0),
+        cx,
+    );
+    save_terminal_metadata_with_main_paths(
+        "Terminal B",
+        project_paths.clone(),
+        project_paths,
+        time(1),
+        cx,
+    );
+    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+    cx.run_until_parked();
+
+    let terminal_id = |title: &str, cx: &mut VisualTestContext| {
+        cx.update(|_window, cx| {
+            TerminalThreadMetadataStore::global(cx)
+                .read(cx)
+                .entries()
+                .find(|metadata| metadata.title.as_ref() == title)
+                .map(|metadata| metadata.terminal_id)
+                .expect("terminal should be saved")
+        })
+    };
+    let notified_titles = |cx: &mut VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _cx| {
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ListEntry::Terminal(terminal) if terminal.has_notification => {
+                        Some(terminal.metadata.title.to_string())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    assert!(notified_titles(cx).is_empty());
+
+    let terminal_a_id = terminal_id("Terminal A", cx);
+    cx.update(|_window, cx| {
+        TerminalThreadMetadataStore::global(cx)
+            .update(cx, |store, cx| store.set_unread(terminal_a_id, true, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(notified_titles(cx), vec!["Terminal A"]);
+    assert!(sidebar.read_with(cx, |sidebar, cx| sidebar.has_notifications(cx)));
+
+    focus_sidebar(&sidebar, cx);
+    cx.dispatch_action(SelectFirst);
+    cx.dispatch_action(SelectNext);
+    cx.dispatch_action(MarkThreadUnread);
+    cx.run_until_parked();
+    assert_eq!(notified_titles(cx), vec!["Terminal B", "Terminal A"]);
+}
+
+#[gpui::test]
 async fn test_refocus_sidebar_with_no_selection_focuses_search(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
     let (multi_workspace, cx) =
@@ -3791,6 +3861,7 @@ async fn test_terminal_metadata_is_deduped_across_project_groups(cx: &mut TestAp
         custom_title: None,
         created_at: now,
         interacted_at: None,
+        unread: false,
         worktree_paths: WorktreePaths::from_path_lists(
             PathList::new(&[PathBuf::from("/project-a")]),
             PathList::new(&[PathBuf::from("/project-b")]),
@@ -5022,6 +5093,7 @@ async fn test_thread_switcher_includes_terminal_metadata_for_open_project_group(
         custom_title: None,
         created_at,
         interacted_at: None,
+        unread: false,
         worktree_paths: WorktreePaths::from_path_lists(
             PathList::new(&[PathBuf::from("/project")]),
             PathList::new(&[PathBuf::from("/project-feature")]),
@@ -5130,6 +5202,7 @@ async fn test_thread_switcher_preserves_closed_terminal_linked_worktree_workspac
         custom_title: None,
         created_at,
         interacted_at: None,
+        unread: false,
         worktree_paths: WorktreePaths::from_path_lists(
             PathList::new(&[PathBuf::from("/project")]),
             worktree_folder_paths.clone(),
@@ -5407,6 +5480,7 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
         custom_title: None,
         created_at: chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
         interacted_at: None,
+        unread: false,
         worktree_paths: WorktreePaths::from_path_lists(
             PathList::new(&[PathBuf::from("/project")]),
             worktree_folder_paths.clone(),
@@ -19109,6 +19183,7 @@ fn save_terminal_metadata_with_main_paths(
                     custom_title: None,
                     created_at,
                     interacted_at: None,
+                    unread: false,
                     worktree_paths: WorktreePaths::from_path_lists(
                         main_worktree_paths,
                         folder_paths,

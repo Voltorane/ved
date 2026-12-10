@@ -56,6 +56,9 @@ pub struct TerminalThreadMetadata {
     /// When the user last pressed Enter in the terminal, or where the sidebar
     /// placed it when the user reordered it.
     pub interacted_at: Option<DateTime<Utc>>,
+    /// The terminal finished work, or the user marked it unread, and it has
+    /// not been opened since.
+    pub unread: bool,
     pub worktree_paths: WorktreePaths,
     pub remote_connection: Option<RemoteConnectionOptions>,
     pub working_directory: Option<PathBuf>,
@@ -306,6 +309,22 @@ impl TerminalThreadMetadataStore {
         );
     }
 
+    pub fn set_unread(&mut self, terminal_id: TerminalId, unread: bool, cx: &mut Context<Self>) {
+        let Some(metadata) = self.entry(terminal_id) else {
+            return;
+        };
+        if metadata.unread == unread {
+            return;
+        }
+        self.save(
+            TerminalThreadMetadata {
+                unread,
+                ..metadata.clone()
+            },
+            cx,
+        );
+    }
+
     pub fn rename_terminal(
         &mut self,
         terminal_id: TerminalId,
@@ -532,6 +551,9 @@ impl Domain for TerminalThreadMetadataDb {
         sql!(
             ALTER TABLE sidebar_terminal_threads ADD COLUMN interacted_at TEXT;
         ),
+        sql!(
+            ALTER TABLE sidebar_terminal_threads ADD COLUMN unread INTEGER;
+        ),
     ];
 }
 
@@ -542,7 +564,7 @@ impl TerminalThreadMetadataDb {
         self.select::<TerminalThreadMetadata>(
             "SELECT terminal_id, title, custom_title, created_at, \
             working_directory, folder_paths, folder_paths_order, main_worktree_paths, \
-            main_worktree_paths_order, remote_connection, delta_clones, interacted_at \
+            main_worktree_paths_order, remote_connection, delta_clones, interacted_at, unread \
             FROM sidebar_terminal_threads \
             ORDER BY created_at DESC",
         )?()
@@ -554,6 +576,7 @@ impl TerminalThreadMetadataDb {
         let custom_title = row.custom_title.as_ref().map(ToString::to_string);
         let created_at = row.created_at.to_rfc3339();
         let interacted_at = row.interacted_at.map(|time| time.to_rfc3339());
+        let unread = row.unread;
         let working_directory = row
             .working_directory
             .as_ref()
@@ -580,8 +603,8 @@ impl TerminalThreadMetadataDb {
         let delta_clones = row.worktree_paths.serialized_delta_clones();
 
         self.write(move |conn| {
-            let sql = "INSERT INTO sidebar_terminal_threads(terminal_id, title, custom_title, created_at, working_directory, folder_paths, folder_paths_order, main_worktree_paths, main_worktree_paths_order, remote_connection, delta_clones, interacted_at) \
-                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+            let sql = "INSERT INTO sidebar_terminal_threads(terminal_id, title, custom_title, created_at, working_directory, folder_paths, folder_paths_order, main_worktree_paths, main_worktree_paths_order, remote_connection, delta_clones, interacted_at, unread) \
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
                        ON CONFLICT(terminal_id) DO UPDATE SET \
                            title = excluded.title, \
                            custom_title = excluded.custom_title, \
@@ -593,7 +616,8 @@ impl TerminalThreadMetadataDb {
                            main_worktree_paths_order = excluded.main_worktree_paths_order, \
                            remote_connection = excluded.remote_connection, \
                            delta_clones = excluded.delta_clones, \
-                           interacted_at = excluded.interacted_at";
+                           interacted_at = excluded.interacted_at, \
+                           unread = excluded.unread";
             let mut stmt = Statement::prepare(conn, sql)?;
             let mut i = stmt.bind(&terminal_id, 1)?;
             i = stmt.bind(&title, i)?;
@@ -606,7 +630,8 @@ impl TerminalThreadMetadataDb {
             i = stmt.bind(&main_worktree_paths_order, i)?;
             i = stmt.bind(&remote_connection, i)?;
             i = stmt.bind(&delta_clones, i)?;
-            stmt.bind(&interacted_at, i)?;
+            i = stmt.bind(&interacted_at, i)?;
+            stmt.bind(&unread, i)?;
             stmt.exec()
         })
         .await
@@ -644,6 +669,7 @@ impl Column for TerminalThreadMetadata {
             Column::column(statement, next)?;
         let (delta_clones, next): (Option<String>, i32) = Column::column(statement, next)?;
         let (interacted_at, next): (Option<String>, i32) = Column::column(statement, next)?;
+        let (unread, next): (Option<bool>, i32) = Column::column(statement, next)?;
 
         let interacted_at = interacted_at
             .as_deref()
@@ -674,6 +700,7 @@ impl Column for TerminalThreadMetadata {
                     .map(SharedString::from),
                 created_at: DateTime::parse_from_rfc3339(&created_at)?.with_timezone(&Utc),
                 interacted_at,
+                unread: unread.unwrap_or(false),
                 worktree_paths,
                 remote_connection,
                 working_directory: working_directory.map(PathBuf::from),
@@ -708,6 +735,7 @@ mod tests {
             custom_title: None,
             created_at: now,
             interacted_at: None,
+            unread: false,
             worktree_paths,
             remote_connection: None,
             working_directory: None,
@@ -738,6 +766,82 @@ mod tests {
 
         metadata.title = "Thinking".into();
         assert_eq!(metadata.display_title().as_ref(), "Fix bug");
+    }
+
+    #[gpui::test]
+    async fn test_unread_survives_database_round_trip(_cx: &mut TestAppContext) {
+        let db =
+            TerminalThreadMetadataDb(gpui::block_on(
+                db::open_test_db::<TerminalThreadMetadataDb>("TERMINAL_THREAD_METADATA_DB_UNREAD"),
+            ));
+        let mut metadata = metadata(
+            "✳ Claude Code",
+            WorktreePaths::from_folder_paths(&PathList::default()),
+        );
+        let terminal_id = metadata.terminal_id;
+
+        db.save(metadata.clone())
+            .await
+            .expect("terminal should save");
+        let stored = |db: &TerminalThreadMetadataDb| {
+            db.list()
+                .expect("terminals should load")
+                .into_iter()
+                .find(|stored| stored.terminal_id == terminal_id)
+                .expect("saved terminal should load")
+        };
+        assert!(!stored(&db).unread);
+
+        metadata.unread = true;
+        db.save(metadata)
+            .await
+            .expect("unread terminal should save");
+        assert!(stored(&db).unread);
+    }
+
+    #[gpui::test]
+    async fn test_set_unread_updates_only_on_change(cx: &mut TestAppContext) {
+        init_test(cx);
+        let metadata = metadata(
+            "✳ Claude Code",
+            WorktreePaths::from_folder_paths(&PathList::default()),
+        );
+        let terminal_id = metadata.terminal_id;
+        let notifications = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let store = TerminalThreadMetadataStore::global(cx);
+            store.update(cx, |store, cx| store.save(metadata, cx));
+            let notifications = notifications.clone();
+            cx.observe(&store, move |_, _| {
+                notifications.set(notifications.get() + 1)
+            })
+            .detach();
+        });
+
+        let set_unread = |unread: bool, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                TerminalThreadMetadataStore::global(cx)
+                    .update(cx, |store, cx| store.set_unread(terminal_id, unread, cx));
+            });
+        };
+        set_unread(true, cx);
+        set_unread(true, cx);
+        assert_eq!(
+            notifications.get(),
+            1,
+            "an unchanged flag should not rewrite the row"
+        );
+        cx.update(|cx| {
+            let store = TerminalThreadMetadataStore::global(cx);
+            assert!(
+                store
+                    .read(cx)
+                    .entry(terminal_id)
+                    .is_some_and(|stored| stored.unread)
+            );
+        });
+        set_unread(false, cx);
+        assert_eq!(notifications.get(), 2);
     }
 
     #[gpui::test]
