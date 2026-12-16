@@ -2392,6 +2392,7 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
         key: ProjectGroupKey::new(None, PathList::new(&[std::path::PathBuf::from(path)])),
         worktree: None,
         label: path.into(),
+        tooltip: None,
         highlight_positions: Vec::new(),
         has_running_threads: false,
         waiting_thread_count: 0,
@@ -2486,6 +2487,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 key: ProjectGroupKey::new(None, expanded_path.clone()),
                 worktree: None,
                 label: "expanded-project".into(),
+                tooltip: None,
                 highlight_positions: Vec::new(),
                 has_running_threads: false,
                 waiting_thread_count: 0,
@@ -2634,6 +2636,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 key: ProjectGroupKey::new(None, collapsed_path.clone()),
                 worktree: None,
                 label: "collapsed-project".into(),
+                tooltip: None,
                 highlight_positions: Vec::new(),
                 has_running_threads: false,
                 waiting_thread_count: 0,
@@ -9386,11 +9389,30 @@ async fn test_group_by_worktree_shows_each_worktree_as_its_own_group(cx: &mut Te
             //
             "v [1 / main]",
             "  Main Thread",
-            "v [1 / wt-feature-a / feature-a]",
+            "v [1 / feature-a / wfa]",
             "  Thread A",
-            "v [1 / wt-feature-b / feature-b]",
+            "v [1 / feature-b / wfb]",
             "  Thread B",
-            "v [1 / wt-feature-c / feature-c]",
+            "v [1 / feature-c / wfc]",
+        ]
+    );
+    let header_tooltips = sidebar.read_with(cx, |sidebar, _cx| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ListEntry::ProjectHeader { tooltip, .. } => tooltip.clone(),
+                _ => None,
+            })
+            .take(2)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        header_tooltips,
+        vec![
+            SharedString::from("project\nBranch: main"),
+            SharedString::from("project\nWorktree: wt-feature-a\nBranch: feature-a"),
         ]
     );
 
@@ -9406,10 +9428,10 @@ async fn test_group_by_worktree_shows_each_worktree_as_its_own_group(cx: &mut Te
             //
             "v [1 / main]",
             "  Main Thread",
-            "> [1 / wt-feature-a / feature-a]",
-            "v [1 / wt-feature-b / feature-b]",
+            "> [1 / feature-a / wfa]",
+            "v [1 / feature-b / wfb]",
             "  Thread B",
-            "v [1 / wt-feature-c / feature-c]",
+            "v [1 / feature-c / wfc]",
         ]
     );
 
@@ -9422,6 +9444,18 @@ async fn test_group_by_worktree_shows_each_worktree_as_its_own_group(cx: &mut Te
         workspace_path_list(multi_workspace.workspace(), cx)
     });
     assert_eq!(active_paths, worktree_b);
+
+    let worktree_c = PathList::new(&[PathBuf::from("/wt-feature-c")]);
+    for worktree in [&worktree_a, &worktree_c] {
+        sidebar.update_in(cx, |sidebar, window, cx| {
+            sidebar.activate_or_open_worktree(&group_key, worktree, window, cx);
+        });
+        cx.run_until_parked();
+        let active_paths = multi_workspace.read_with(cx, |multi_workspace, cx| {
+            workspace_path_list(multi_workspace.workspace(), cx)
+        });
+        assert_eq!(&active_paths, worktree);
+    }
 
     cx.update(|_window, cx| set_group_by_worktree(false, cx));
     cx.run_until_parked();
@@ -9558,7 +9592,7 @@ async fn test_group_by_worktree_lists_worktrees_of_multi_root_project(cx: &mut T
             //
             "v [1]",
             "  Main Thread",
-            "v [1 / wt-feature-a / feature-a]",
+            "v [1 / feature-a / wfa]",
         ]
     );
 
@@ -19223,4 +19257,13 @@ fn updated_entries(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext) 
     sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
     cx.run_until_parked();
     visible_entries_as_strings(sidebar, cx)
+}
+
+#[test]
+fn test_worktree_initials() {
+    assert_eq!(worktree_initials("polar-horizon"), "ph");
+    assert_eq!(worktree_initials("moneycorp-buyback-returns"), "mbr");
+    assert_eq!(worktree_initials("pr-8774"), "p8774");
+    assert_eq!(worktree_initials("the_1510"), "t1510");
+    assert_eq!(worktree_initials("---"), "---");
 }

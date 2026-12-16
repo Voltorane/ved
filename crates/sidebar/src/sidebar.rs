@@ -426,6 +426,7 @@ enum ListEntry {
         /// per worktree; the header then covers only that worktree's rows.
         worktree: Option<PathList>,
         label: SharedString,
+        tooltip: Option<SharedString>,
         highlight_positions: Vec<usize>,
         has_running_threads: bool,
         waiting_thread_count: usize,
@@ -674,6 +675,31 @@ fn worktree_group_candidates_for_workspaces(
     candidates.sort_by(|a, b| a.paths().cmp(b.paths()));
     candidates.dedup();
     candidates
+}
+
+struct WorktreeHeaderText {
+    label: SharedString,
+    /// The label with full worktree names, for sorting and search.
+    full_label: String,
+    tooltip: SharedString,
+}
+
+/// `polar-horizon` -> `ph`, `pr-8774` -> `p8774`: numbers stay whole since
+/// they usually identify the worktree.
+fn worktree_initials(name: &str) -> String {
+    let mut initials = String::new();
+    for word in name.split(|character: char| !character.is_alphanumeric()) {
+        if word.chars().all(|character| character.is_ascii_digit()) {
+            initials.push_str(word);
+        } else if let Some(first) = word.chars().next() {
+            initials.push(first);
+        }
+    }
+    if initials.is_empty() {
+        name.to_string()
+    } else {
+        initials
+    }
 }
 
 async fn find_open_pull_request(
@@ -1774,10 +1800,20 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let path_list = project_group_key.path_list().clone();
+        self.open_workspace_in_group(project_group_key, path_list, window, cx);
+    }
+
+    fn open_workspace_in_group(
+        &mut self,
+        project_group_key: &ProjectGroupKey,
+        path_list: PathList,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(multi_workspace) = self.multi_workspace.upgrade() else {
             return;
         };
-        let path_list = project_group_key.path_list().clone();
         let host = project_group_key.host().cloned();
         let provisional_key = Some(project_group_key.clone());
         let active_workspace = multi_workspace.read(cx).workspace().clone();
@@ -2439,6 +2475,7 @@ impl Sidebar {
                         &mut entries,
                         &mut project_header_indices,
                         group_key,
+                        &label,
                         project_number,
                         &branch_by_path,
                         worktree_candidates,
@@ -2467,6 +2504,7 @@ impl Sidebar {
                     key: group_key.clone(),
                     worktree: None,
                     label,
+                    tooltip: None,
                     highlight_positions: workspace_highlight_positions,
                     has_running_threads,
                     waiting_thread_count,
@@ -2487,6 +2525,7 @@ impl Sidebar {
                     &mut entries,
                     &mut project_header_indices,
                     group_key,
+                    &label,
                     project_number,
                     &branch_by_path,
                     worktree_candidates,
@@ -2531,6 +2570,7 @@ impl Sidebar {
                     key: group_key.clone(),
                     worktree: None,
                     label,
+                    tooltip: None,
                     highlight_positions: Vec::new(),
                     has_running_threads,
                     waiting_thread_count,
@@ -2593,6 +2633,7 @@ impl Sidebar {
         entries: &mut Vec<ListEntry>,
         project_header_indices: &mut Vec<usize>,
         group_key: &ProjectGroupKey,
+        project_label: &SharedString,
         project_number: usize,
         branch_by_path: &HashMap<PathBuf, SharedString>,
         worktree_candidates: Vec<PathList>,
@@ -2660,32 +2701,40 @@ impl Sidebar {
                             .first()
                             .map(|terminal| terminal.worktrees.as_slice())
                     });
-                let label = Self::worktree_group_label(
+                let header_text = Self::worktree_group_label(
                     group_key,
+                    project_label,
                     project_number,
                     &worktree.paths,
                     row_worktree_infos,
                     branch_by_path,
                 );
-                (label, worktree)
+                (header_text, worktree)
             })
             .collect::<Vec<_>>();
-        labeled_worktrees.sort_by(|(left_label, left), (right_label, right)| {
+        labeled_worktrees.sort_by(|(left_text, left), (right_text, right)| {
             let left_is_main = &left.paths == main_paths;
             let right_is_main = &right.paths == main_paths;
-            right_is_main
-                .cmp(&left_is_main)
-                .then_with(|| left_label.to_lowercase().cmp(&right_label.to_lowercase()))
+            right_is_main.cmp(&left_is_main).then_with(|| {
+                left_text
+                    .full_label
+                    .to_lowercase()
+                    .cmp(&right_text.full_label.to_lowercase())
+            })
         });
 
-        for (label, mut worktree) in labeled_worktrees {
+        for (header_text, mut worktree) in labeled_worktrees {
             let has_rows = !worktree.threads.is_empty() || !worktree.terminals.is_empty();
             let highlight_positions = if query.is_empty() {
                 Vec::new()
             } else {
-                fuzzy_match_positions(query, &label).unwrap_or_default()
+                fuzzy_match_positions(query, &header_text.label).unwrap_or_default()
             };
-            if !query.is_empty() && !has_rows && highlight_positions.is_empty() {
+            if !query.is_empty()
+                && !has_rows
+                && highlight_positions.is_empty()
+                && fuzzy_match_positions(query, &header_text.full_label).is_none()
+            {
                 continue;
             }
 
@@ -2704,7 +2753,8 @@ impl Sidebar {
             entries.push(ListEntry::ProjectHeader {
                 key: group_key.clone(),
                 worktree: Some(worktree.paths.clone()),
-                label,
+                label: header_text.label,
+                tooltip: Some(header_text.tooltip),
                 highlight_positions,
                 has_running_threads: worktree
                     .threads
@@ -2750,24 +2800,25 @@ impl Sidebar {
         }
     }
 
-    /// Names a worktree header after its project, plus the linked worktree's
-    /// short name. Rows carry the most accurate names (they know about
-    /// Zed-managed checkouts), so their chips win over names derived from paths.
-    /// `{project number} / {worktree} / {branch}`; the main checkout has no
-    /// worktree segment.
+    /// Labels a worktree header `{project number} / {branch} / {worktree initials}`.
+    /// The main checkout has no worktree segment, and a worktree without a
+    /// branch keeps its full name. Rows carry the most accurate worktree names
+    /// (they know about Zed-managed checkouts), so their chips win over names
+    /// derived from paths.
     fn worktree_group_label(
         group_key: &ProjectGroupKey,
+        project_label: &SharedString,
         project_number: usize,
         worktree: &PathList,
         row_worktree_infos: Option<&[ThreadItemWorktreeInfo]>,
         branch_by_path: &HashMap<PathBuf, SharedString>,
-    ) -> SharedString {
+    ) -> WorktreeHeaderText {
         let main_paths = group_key.path_list().paths();
         let row_worktree_infos = row_worktree_infos.unwrap_or_default();
-        let mut segments = vec![project_number.to_string()];
 
+        let mut worktree_names: Vec<String> = Vec::new();
         if worktree != group_key.path_list() {
-            let mut worktree_names: Vec<String> = row_worktree_infos
+            worktree_names = row_worktree_infos
                 .iter()
                 .filter(|info| info.kind == ui::WorktreeKind::Linked)
                 .filter_map(|info| info.worktree_name.as_ref().map(|name| name.to_string()))
@@ -2799,7 +2850,6 @@ impl Sidebar {
                     .map(|name| name.to_string_lossy().into_owned())
                     .collect();
             }
-            segments.push(worktree_names.join(", "));
         }
 
         let mut branches: Vec<String> = Vec::new();
@@ -2815,11 +2865,40 @@ impl Sidebar {
                 branches.push(branch.to_string());
             }
         }
-        if !branches.is_empty() {
-            segments.push(branches.join(", "));
+
+        let worktree_name = worktree_names.join(", ");
+        let branch = branches.join(", ");
+        let short_worktree_name = if branch.is_empty() {
+            worktree_name.clone()
+        } else {
+            worktree_names
+                .iter()
+                .map(|name| worktree_initials(name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        let join_segments = |worktree_segment: &str| {
+            [project_number.to_string().as_str(), &branch, worktree_segment]
+                .into_iter()
+                .filter(|segment| !segment.is_empty())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        };
+
+        let mut tooltip_lines = vec![project_label.to_string()];
+        if !worktree_name.is_empty() {
+            tooltip_lines.push(format!("Worktree: {worktree_name}"));
+        }
+        if !branch.is_empty() {
+            tooltip_lines.push(format!("Branch: {branch}"));
         }
 
-        segments.join(" / ").into()
+        WorktreeHeaderText {
+            label: join_segments(&short_worktree_name).into(),
+            full_label: join_segments(&worktree_name),
+            tooltip: tooltip_lines.join("\n").into(),
+        }
     }
 
     fn schedule_update_entries(&mut self, select_first_after_update: bool, cx: &mut Context<Self>) {
@@ -3049,6 +3128,7 @@ impl Sidebar {
                 key,
                 worktree,
                 label,
+                tooltip,
                 highlight_positions,
                 has_running_threads,
                 waiting_thread_count,
@@ -3067,6 +3147,7 @@ impl Sidebar {
                     key,
                     worktree.as_ref(),
                     label,
+                    tooltip.as_ref(),
                     highlight_positions,
                     *has_running_threads,
                     *waiting_thread_count,
@@ -3127,6 +3208,7 @@ impl Sidebar {
         key: &ProjectGroupKey,
         worktree: Option<&PathList>,
         label: &SharedString,
+        tooltip: Option<&SharedString>,
         highlight_positions: &[usize],
         has_running_threads: bool,
         waiting_thread_count: usize,
@@ -3155,6 +3237,9 @@ impl Sidebar {
         let key_for_focus = key.clone();
         let worktree_for_toggle = worktree.cloned();
 
+        let switch_worktree_button =
+            self.render_switch_worktree_button(ix, id_prefix, key, worktree, is_active, cx);
+
         let color = cx.theme().colors();
         let sidebar_base_bg = if is_sticky {
             color.panel_background_for_overlay()
@@ -3178,6 +3263,16 @@ impl Sidebar {
                 .when(!is_active, |this| this.color(Color::Muted))
                 .when(!opaque_window, |this| this.truncate())
                 .into_any_element()
+        };
+        let label = match tooltip {
+            Some(tooltip) => div()
+                .id(SharedString::from(format!("{id_prefix}project-header-label-{ix}")))
+                .min_w_0()
+                .overflow_hidden()
+                .child(label)
+                .tooltip(Tooltip::text(tooltip.clone()))
+                .into_any_element(),
+            None => label,
         };
 
         let base_bg = color.background.blend(sidebar_base_bg);
@@ -3225,6 +3320,7 @@ impl Sidebar {
                     .min_w_0()
                     .w_full()
                     .gap_1()
+                    .children(switch_worktree_button)
                     .children(self.render_pull_request_button(ix, id_prefix, worktree))
                     .child(label)
                     .when_some(self.render_remote_project_icon(ix, host), |this, icon| {
@@ -3726,6 +3822,39 @@ impl Sidebar {
             })
             .detach();
         }
+    }
+
+    fn render_switch_worktree_button(
+        &self,
+        ix: usize,
+        id_prefix: &str,
+        key: &ProjectGroupKey,
+        worktree: Option<&PathList>,
+        is_active: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let worktree = worktree?.clone();
+        let key = key.clone();
+        let button = IconButton::new(
+            SharedString::from(format!("{id_prefix}project-header-switch-worktree-{ix}")),
+            IconName::GitWorktree,
+        )
+        .icon_size(IconSize::Small)
+        .icon_color(Color::Muted)
+        .disabled(is_active)
+        .tooltip(Tooltip::text("Switch to Worktree"))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.activate_or_open_worktree(&key, &worktree, window, cx);
+        }));
+
+        Some(
+            div()
+                .flex_none()
+                // The header toggles collapse on click; this button only switches worktrees.
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(button)
+                .into_any_element(),
+        )
     }
 
     fn render_pull_request_button(
@@ -4245,6 +4374,7 @@ impl Sidebar {
             key,
             worktree,
             label,
+            tooltip,
             highlight_positions,
             has_running_threads,
             waiting_thread_count,
@@ -4265,6 +4395,7 @@ impl Sidebar {
             key,
             worktree.as_ref(),
             &label,
+            tooltip.as_ref(),
             &highlight_positions,
             *has_running_threads,
             *waiting_thread_count,
@@ -8388,6 +8519,31 @@ impl Sidebar {
                 cx,
             ),
         }
+    }
+
+    fn activate_or_open_worktree(
+        &mut self,
+        key: &ProjectGroupKey,
+        worktree: &PathList,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.multi_workspace.upgrade().and_then(|multi_workspace| {
+            multi_workspace
+                .read(cx)
+                .workspace_for_paths(worktree, key.host(), cx)
+        });
+        match workspace {
+            Some(workspace) => {
+                if self.is_active_workspace(&workspace, cx) {
+                    return;
+                }
+                self.activate_workspace(&workspace, window, cx);
+            }
+            None => self.open_workspace_in_group(key, worktree.clone(), window, cx),
+        }
+        self.selection = None;
+        self.active_entry = None;
     }
 
     /// Return the active workspace when it belongs to the group
